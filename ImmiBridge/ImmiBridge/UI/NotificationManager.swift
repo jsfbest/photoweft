@@ -106,10 +106,22 @@ final class NotificationManager: ObservableObject {
         let content = UNMutableNotificationContent()
         content.title = "Backup Error"
         content.body = message
-        content.sound = .defaultCritical
+        content.sound = .default
         content.categoryIdentifier = "BACKUP_ERROR"
 
         sendNotification(id: "backup-error-\(UUID().uuidString)", content: content)
+    }
+
+    @discardableResult
+    func sendSyncSafetyPause(message: String) -> Bool {
+        guard notifyOnError, authorizationStatus == .authorized else { return false }
+        let content = UNMutableNotificationContent()
+        content.title = UIStrings.display("PhotoWeft 已停删，需要处理")
+        content.body = message
+        content.sound = .default
+        content.categoryIdentifier = "SYNC_SAFETY"
+        sendNotification(id:"sync-safety-pause",content:content)
+        return true
     }
 
     func sendBackupSkipped(reason: String) {

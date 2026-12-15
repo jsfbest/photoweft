@@ -43,7 +43,8 @@ Task {
     let client = ImmichClient(
         serverURL: base,
         apiKey: apiKey,
-        logger: { print("         [client log] \($0)") }
+        logger: { print("         [client log] \($0)") },
+        allowUploads: true
     )
 
     print("\n=== A. version probe (real isLegacyV2()) ===")
@@ -173,6 +174,21 @@ Task {
                   "isFavorite=\(String(describing: detail.isFavorite)) lat=\(String(describing: detail.effectiveLatitude)) lon=\(String(describing: detail.effectiveLongitude))")
         } catch {
             check("metadata write", false, "threw: \(error)")
+        }
+    }
+
+    print("\n=== H. forward-sync read-only API contract (isolated fixture only) ===")
+    if let id = uploadedId {
+        do {
+            let forward = try ForwardImmichAPI(serverURL: base, apiKey: apiKey)
+            let context = try await forward.context()
+            let detail = try await forward.asset(id)
+            check("forward API verifies owner, checksum, internal library and trash state", detail.ownerID == context.ownerID && detail.libraryID == nil && !detail.isTrashed && detail.checksum == sha1,
+                  "verified fixture asset identity; trash retention=\(context.trashDays) days")
+            let match = try await forward.match(sourceID: "read-only-fixture-match", role: "original", checksum: sha1!)
+            check("read-only checksum match returns exact uploaded id without adopting it", match?.remoteID == id && match?.managed == false, "no uploads, trash or restore calls made by forward matcher")
+        } catch {
+            check("forward API contract", false, "threw: \(error)")
         }
     }
 

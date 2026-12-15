@@ -60,6 +60,11 @@ public final class ManifestStore: @unchecked Sendable {
           deletedAt REAL
         );
         CREATE INDEX IF NOT EXISTS idx_entries_lastSeenRunId ON entries(lastSeenRunId);
+        CREATE TABLE IF NOT EXISTS mirror_memberships (
+          scope TEXT NOT NULL,
+          key TEXT NOT NULL,
+          PRIMARY KEY(scope, key)
+        );
         """)
     }
 
@@ -159,10 +164,35 @@ public final class ManifestStore: @unchecked Sendable {
         let sql = "UPDATE entries SET deletedAt = ? WHERE key = ?;"
         var stmt: OpaquePointer?
         defer { if stmt != nil { sqlite3_finalize(stmt) } }
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) != SQLITE_OK { return }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw NSError(domain:"ManifestStore",code:5) }
         sqlite3_bind_double(stmt, 1, deletedAt)
         sqlite3_bind_text(stmt, 2, key, -1, SQLITE_TRANSIENT)
-        _ = sqlite3_step(stmt)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw NSError(domain:"ManifestStore",code:6) }
+    }
+
+    /// Only a successful complete scan may register ownership. Legacy/unrelated entries
+    /// have no membership and are retained; changing source scope cannot adopt them for cleanup.
+    public func mirrorCleanupKeys(scope: String, runId: String, prefix: String) throws -> [String] {
+        lock.lock();defer {lock.unlock()}
+        guard let db else {throw NSError(domain:"ManifestStore",code:7)}
+        try exec("BEGIN IMMEDIATE;")
+        do {
+            let register = "INSERT OR IGNORE INTO mirror_memberships(scope,key) SELECT ?,key FROM entries WHERE lastSeenRunId = ? AND deletedAt IS NULL AND substr(key,1,?) = ?;"
+            var insert:OpaquePointer?;defer {sqlite3_finalize(insert)}
+            guard sqlite3_prepare_v2(db,register,-1,&insert,nil) == SQLITE_OK else {throw NSError(domain:"ManifestStore",code:8)}
+            sqlite3_bind_text(insert,1,scope,-1,SQLITE_TRANSIENT);sqlite3_bind_text(insert,2,runId,-1,SQLITE_TRANSIENT)
+            sqlite3_bind_int(insert,3,Int32(prefix.count));sqlite3_bind_text(insert,4,prefix,-1,SQLITE_TRANSIENT)
+            guard sqlite3_step(insert) == SQLITE_DONE else {throw NSError(domain:"ManifestStore",code:9)}
+            let query = "SELECT e.key FROM entries e JOIN mirror_memberships m ON m.key=e.key WHERE m.scope=? AND e.lastSeenRunId != ? AND e.deletedAt IS NULL AND substr(e.key,1,?)=? AND NOT EXISTS (SELECT 1 FROM mirror_memberships other WHERE other.key=e.key AND other.scope != m.scope) ORDER BY e.key;"
+            var stmt:OpaquePointer?;defer {sqlite3_finalize(stmt)}
+            guard sqlite3_prepare_v2(db,query,-1,&stmt,nil) == SQLITE_OK else {throw NSError(domain:"ManifestStore",code:10)}
+            sqlite3_bind_text(stmt,1,scope,-1,SQLITE_TRANSIENT);sqlite3_bind_text(stmt,2,runId,-1,SQLITE_TRANSIENT)
+            sqlite3_bind_int(stmt,3,Int32(prefix.count));sqlite3_bind_text(stmt,4,prefix,-1,SQLITE_TRANSIENT)
+            var keys:[String] = [];var result = sqlite3_step(stmt)
+            while result == SQLITE_ROW {keys.append(String(cString:sqlite3_column_text(stmt,0)));result = sqlite3_step(stmt)}
+            guard result == SQLITE_DONE else {throw NSError(domain:"ManifestStore",code:11)}
+            try exec("COMMIT;");return keys
+        } catch {try? exec("ROLLBACK;");throw error}
     }
 
     public func keysNotSeen(runId: String) -> [String] {
@@ -180,4 +210,19 @@ public final class ManifestStore: @unchecked Sendable {
         }
         return keys
     }
+}
+
+/// Keep cleanup reversible and confined to this destination, including symlink resolution.
+func quarantineMirrorFile(destination: URL, relativePath: String) throws {
+    let root = destination.resolvingSymlinksInPath().standardizedFileURL
+    let source = root.appendingPathComponent(relativePath).standardizedFileURL
+    guard !relativePath.isEmpty, !relativePath.hasPrefix("/"),
+          !relativePath.split(separator:"/").contains(".."),
+          !relativePath.hasPrefix(".immibridge"),
+          source.resolvingSymlinksInPath().path.hasPrefix(root.path + "/") else {throw NSError(domain:"MirrorSafety",code:1)}
+    guard FileManager.default.fileExists(atPath:source.path) else {return}
+    let target = root.appendingPathComponent(".immibridge-trash/" + UUID().uuidString).appendingPathComponent(relativePath)
+    guard target.resolvingSymlinksInPath().path.hasPrefix(root.path + "/") else {throw NSError(domain:"MirrorSafety",code:2)}
+    try FileManager.default.createDirectory(at:target.deletingLastPathComponent(),withIntermediateDirectories:true)
+    try FileManager.default.moveItem(at:source,to:target)
 }

@@ -3,47 +3,37 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleDisplayName</key>
-	<string>ImmiBridge</string>
+	<string>PhotoWeft</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
 	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 	<key>CFBundleName</key>
-	<string>ImmiBridge</string>
+	<string>PhotoWeft</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.1.1</string>
+	<string>0.1.0</string>
 	<key>CFBundleVersion</key>
-	<string>8</string>
+	<string>1</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.photography</string>
 	<key>LSMinimumSystemVersion</key>
-	<string>12.0</string>
+	<string>13.0</string>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>ImmiBridge uses Photos automation to read keywords (tags) so they can be synced to Immich.</string>
+	<string>PhotoWeft uses Photos automation to read keywords (tags) so they can be synced to Immich.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_http._tcp</string>
 		<string>_https._tcp</string>
 	</array>
 	<key>NSHumanReadableCopyright</key>
-	<string>Copyright © 2025 Emery Silberman. All rights reserved.</string>
+	<string>PhotoWeft contributors. Based on ImmiBridge, Copyright 2025 Emery Silberman. MIT License.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>ImmiBridge needs local network access to connect to your Immich server on your home or office network.</string>
+	<string>PhotoWeft needs local network access to connect to your Immich server on your home or office network.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>ImmiBridge needs access to export your Photos library for backup.</string>
+	<string>PhotoWeft needs access to export your Photos library for backup.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>ImmiBridge needs access to export your Photos library for backup.</string>
-	<key>SUEnableAutomaticChecks</key>
-	<true/>
-	<key>SUEnableInstallerLauncherService</key>
-	<true/>
-	<key>SUFeedURL</key>
-	<string>https://emerysilb.github.io/immibridge/appcast.xml</string>
-	<key>SUPublicEDKey</key>
-	<string>fjX+ZZ0VmssNsaRFaejhCJiq+wskWCUMVurJFCiiAEs=</string>
-	<key>SUScheduledCheckInterval</key>
-	<integer>86400</integer>
+	<string>PhotoWeft reads your Photos library to associate existing Immich assets and detect changes. It does not delete photos from Apple Photos.</string>
 </dict>
 </plist>

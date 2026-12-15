@@ -7,6 +7,7 @@ import SwiftUI
 
 @MainActor
 final class PhotoBackupViewModel: ObservableObject {
+    let deletionSync: ForwardSyncViewModel
     enum Mode: String, CaseIterable, Identifiable {
         case originals, edited, both
         var id: String { rawValue }
@@ -116,6 +117,61 @@ final class PhotoBackupViewModel: ObservableObject {
         let errorDescription: String
     }
 
+    enum SignInMethod: String, CaseIterable, Identifiable {
+        case account, apiKey
+        var id:String {rawValue}
+        var label:String {self == .account ? "账号密码":"API Key"}
+    }
+    @Published var immichSignInMethod: SignInMethod = .account {
+        didSet {
+            defaults.set(immichSignInMethod.rawValue,forKey:"immichSignInMethod")
+            if oldValue != immichSignInMethod {clearImmichLogin()}
+        }
+    }
+    @Published var immichLoginEmail = ""
+    @Published var immichLoginPassword = ""
+    @Published private(set) var immichIsSigningIn = false
+    var canCheckImmichCredential: Bool {immichSignInMethod == .apiKey || ImmichAuthentication.isSession(immichApiKey)}
+
+    func clearImmichLogin() {
+        immichApiKey = "";keychain.set("",account:"immichApiKey")
+        immichIsConnected = false;immichTestStatus = "未登录"
+    }
+
+    func signInToImmich() {
+        guard executionAllowed, !immichIsSigningIn, !immichLoginEmail.isEmpty, !immichLoginPassword.isEmpty else {return}
+        let serverText = normalizeImmichBaseURLString(immichServerURL)
+        guard let url = URL(string:serverText), TestEnvironmentBoundary.permitsConnection(url) else {
+            immichTestStatus = "请填写 HTTPS 或可信局域网 HTTP 私有 IP 地址。";return
+        }
+        immichServerURL = serverText
+        let email = immichLoginEmail, password = immichLoginPassword
+        immichIsSigningIn = true;immichTestStatus = "正在登录…";immichIsConnected = false
+        if isLocalNetworkURL(serverText) {LocalNetworkPermission.requestPrompt()}
+        Task {
+            defer {immichLoginPassword = "";immichIsSigningIn = false}
+            do {
+                let credential = try await ImmichAuthentication.signIn(server:url,email:email,password:password)
+                guard immichServerURL == serverText, immichSignInMethod == .account else {return}
+                immichApiKey = credential
+                defaults.set(serverText,forKey:"immichServerURL");defaults.set(email,forKey:"immichLoginEmail")
+                keychain.set(credential,account:"immichApiKey")
+                immichIsConnected = true;lastImmichCheckAt = Date();immichTestStatus = TestEnvironmentBoundary.productionReadOnly ? "账号已登录（只读）":"账号已登录"
+                deletionSync.connectionCheckCompleted()
+                showImmichConnectionError = false;immichConnectionErrorMessage = ""
+            } catch {
+                immichTestStatus = (error as? ImmichAuthenticationError)?.localizedDescription ?? "登录请求未完成，请检查网络或稍后重试。"
+            }
+        }
+    }
+
+    @Published var macUploadEnabled: Bool = false {
+        didSet {
+            if TestEnvironmentBoundary.productionReadOnly && macUploadEnabled { macUploadEnabled = false }
+            defaults.set(macUploadEnabled, forKey: "macUploadEnabled")
+            if !macUploadEnabled && isRunning { cancel() }
+        }
+    }
     @Published var destinationMode: DestinationMode = .immich
     @Published var sourceMode: SourceMode = .photos
     @Published var destinationPath: String = ""
@@ -153,15 +209,24 @@ final class PhotoBackupViewModel: ObservableObject {
     @Published var immichConnectionErrorMessage: String = ""
     @Published var showLocalNetworkPermissionNeeded: Bool = false
     @Published var immichSyncAlbums: Bool = false
-    @Published var immichUpdateChangedAssets: Bool = false
     @Published var immichSyncMetadata: Bool = true
     /// If true, overwrite existing Immich metadata; if false (default), only add missing metadata
     @Published var immichMetadataOverwrite: Bool = false
 
     @Published private(set) var photosIsConnected: Bool = false
     @Published private(set) var photosConnectionText: String = "Checking…"
+    #if IMMIBRIDGE_GUI_PREVIEW
+    func configureSyntheticPreviewConnections() {
+        guard !executionAllowed else {return}
+        photosIsConnected = true;photosConnectionText = "Synthetic preview library"
+        immichIsConnected = true;immichTestStatus = "Synthetic preview session"
+    }
+    #endif
     @Published var shouldShowSetupWizard: Bool = false
 
+    let startedAt = Date()
+    @Published private(set) var lastSuccessfulUploadAt: Date?
+    @Published private(set) var lastImmichCheckAt: Date?
     @Published private(set) var isRunning: Bool = false
     @Published private(set) var statusText: String = "Idle"
     @Published private(set) var progressValue: Double = 0
@@ -212,17 +277,31 @@ final class PhotoBackupViewModel: ObservableObject {
     private var logFlushTask: Task<Void, Never>?
     private var isLogVisible: Bool = false
 
-    private let defaults = UserDefaults.standard
-    private let keychain = KeychainStore(service: "com.emerysilb.immibridge")
+    private let defaults: UserDefaults
+    private let executionAllowed: Bool
+    private let isolatedStateDirectory: URL?
+    private let keychain = KeychainStore(service: ImmiBridgeApplicationIdentity.keychainService)
 
     // Security-scoped bookmarks (MAS-friendly)
     @Published private(set) var folderDestinationBookmark: Data? = nil
     @Published private(set) var customFolderBookmarks: [Data] = []
     @Published private(set) var customFolderPaths: [String] = []
 
-    init() {
+    init(defaults: UserDefaults = .standard, deletionSync: ForwardSyncViewModel? = nil,
+         loadCredentials: Bool = true, initializePhotos: Bool = true,
+         executionAllowed: Bool = true, stateDirectory: URL? = nil) {
+        self.executionAllowed = executionAllowed
+        self.isolatedStateDirectory = stateDirectory
+        self.defaults = defaults
+        self.deletionSync = deletionSync ?? ForwardSyncViewModel()
+        macUploadEnabled = !TestEnvironmentBoundary.productionReadOnly && defaults.bool(forKey: "macUploadEnabled")
+        lastSuccessfulUploadAt = defaults.object(forKey: "lastSuccessfulUploadAt") as? Date
         immichServerURL = defaults.string(forKey: "immichServerURL") ?? ""
-        immichApiKey = keychain.get(account: "immichApiKey") ?? ""
+        immichApiKey = loadCredentials ? (keychain.get(account: "immichApiKey") ?? "") : ""
+        immichSignInMethod = SignInMethod(rawValue:defaults.string(forKey:"immichSignInMethod") ?? "") ?? (TestEnvironmentBoundary.productionAccess ? .account:.apiKey)
+        immichLoginEmail = defaults.string(forKey:"immichLoginEmail") ?? ""
+        if immichSignInMethod == .account && !ImmichAuthentication.isSession(immichApiKey) {immichApiKey = ""}
+
         let storedConcurrency = defaults.integer(forKey: "immichUploadConcurrency")
         if storedConcurrency > 0 {
             immichUploadConcurrency = storedConcurrency
@@ -262,7 +341,6 @@ final class PhotoBackupViewModel: ObservableObject {
             selectedAlbumIds = Set(ids)
         }
         immichSyncAlbums = defaults.bool(forKey: "immichSyncAlbums")
-        immichUpdateChangedAssets = defaults.bool(forKey: "immichUpdateChangedAssets")
 
         if let raw = defaults.string(forKey: "backupMode"),
            let v = BackupModeUI(rawValue: raw) {
@@ -314,13 +392,15 @@ final class PhotoBackupViewModel: ObservableObject {
         }
 
         // Check if first run - show setup wizard if never completed
-        if !defaults.bool(forKey: "hasCompletedSetupWizard") {
+        if !TestEnvironmentBoundary.productionAccess && !defaults.bool(forKey: "hasCompletedSetupWizard") {
             shouldShowSetupWizard = true
         }
 
         // Only auto-request photos permission if not showing wizard
-        refreshPhotosAuthorizationStatus(autoRequest: !shouldShowSetupWizard)
-        refreshAlbumsIfPossible()
+        if initializePhotos {
+            refreshPhotosAuthorizationStatus(autoRequest: false)
+            refreshAlbumsIfPossible()
+        }
 
         // Sync timeout changes to the thread-safe managed value
         managedTimeout.store(timeoutSeconds)
@@ -346,20 +426,27 @@ final class PhotoBackupViewModel: ObservableObject {
     }
 
     func refreshPhotosAuthorizationStatus(autoRequest: Bool = false) {
+        guard executionAllowed else { photosIsConnected = false; photosConnectionText = "隔离预览：未访问图库"; return }
+        guard TestEnvironmentBoundary.photosReadsAllowed() else {
+            photosIsConnected = false; photosConnectionText = "仅允许独立测试用户 immibridge-test"; return
+        }
         let auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         switch auth {
-        case .authorized, .limited:
+        case .authorized:
             photosIsConnected = true
-            photosConnectionText = "Connected (Library)"
+            photosConnectionText = "已授权读取图库"
+        case .limited:
+            photosIsConnected = false
+            photosConnectionText = "仅部分访问，需要完整照片权限"
         case .notDetermined:
             photosIsConnected = false
-            photosConnectionText = "Permission Needed"
+            photosConnectionText = "需要授权读取"
             if autoRequest {
                 requestPhotosAccess()
             }
         case .denied, .restricted:
             photosIsConnected = false
-            photosConnectionText = "No Access"
+            photosConnectionText = "未获照片权限"
         @unknown default:
             photosIsConnected = false
             photosConnectionText = "Unknown"
@@ -367,15 +454,23 @@ final class PhotoBackupViewModel: ObservableObject {
     }
 
     func requestPhotosAccess() {
+        guard executionAllowed, TestEnvironmentBoundary.photosReadsAllowed() else { return }
+        let current = PHPhotoLibrary.authorizationStatus(for:.readWrite)
+        if current == .denied || current == .restricted || current == .limited {
+            if let url = URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_Photos") {NSWorkspace.shared.open(url)}
+            return
+        }
         PHPhotoLibrary.requestAuthorization(for: .readWrite) { [weak self] _ in
             Task { @MainActor in
                 self?.refreshPhotosAuthorizationStatus()
                 self?.refreshAlbumsIfPossible()
+                self?.deletionSync.photoAuthorizationChanged()
             }
         }
     }
 
     func refreshAlbumsIfPossible() {
+        guard executionAllowed, TestEnvironmentBoundary.photosReadsAllowed() else { availableAlbums = []; return }
         let auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard auth == .authorized || auth == .limited else {
             availableAlbums = []
@@ -505,38 +600,22 @@ final class PhotoBackupViewModel: ObservableObject {
         return url
     }
 
+    var canRunScheduledUpload: Bool { !TestEnvironmentBoundary.productionReadOnly && macUploadEnabled && deletionSync.safetyReady && deletionSync.state.effectiveServiceMode == .running }
+
+    func recordServiceEvent(_ text: String) { appendLog("Service: " + text) }
+
     var canStart: Bool {
-        if isRunning { return false }
-        if sourceMode == .photos || sourceMode == .both {
-            if albumSource == .selectedAlbums, selectedAlbumIds.isEmpty { return false }
-        }
+        guard executionAllowed, canRunScheduledUpload, !isRunning, !deletionSync.busy else { return false }
+        if sourceMode != .files && albumSource == .selectedAlbums && selectedAlbumIds.isEmpty { return false }
         switch destinationMode {
-        case .folder:
-            if destinationPath.isEmpty { return false }
-            if sourceMode == .files { return !customFolderPaths.isEmpty }
-            return true
-        case .immich:
-            if immichServerURL.isEmpty || immichApiKey.isEmpty { return false }
-            if sourceMode == .files { return !customFolderPaths.isEmpty }
-            return true
-        case .both:
-            if destinationPath.isEmpty || immichServerURL.isEmpty || immichApiKey.isEmpty { return false }
-            if sourceMode == .files { return !customFolderPaths.isEmpty }
-            return true
+        case .folder: return !destinationPath.isEmpty && (sourceMode != .files || !customFolderPaths.isEmpty)
+        case .immich: return !immichServerURL.isEmpty && !immichApiKey.isEmpty && (sourceMode != .files || !customFolderPaths.isEmpty)
+        case .both: return !destinationPath.isEmpty && !immichServerURL.isEmpty && !immichApiKey.isEmpty && (sourceMode != .files || !customFolderPaths.isEmpty)
         }
     }
-
-    var canStartFolderOnly: Bool {
-        !isRunning && !destinationPath.isEmpty
-    }
-
-    var canStartImmichOnly: Bool {
-        !isRunning && !immichServerURL.isEmpty && !immichApiKey.isEmpty
-    }
-
-    var canStartBoth: Bool {
-        !isRunning && !destinationPath.isEmpty && !immichServerURL.isEmpty && !immichApiKey.isEmpty
-    }
+    var canStartFolderOnly: Bool { macUploadEnabled && !isRunning && !destinationPath.isEmpty }
+    var canStartImmichOnly: Bool { macUploadEnabled && !isRunning && !immichServerURL.isEmpty && !immichApiKey.isEmpty }
+    var canStartBoth: Bool { canStartImmichOnly && !destinationPath.isEmpty }
 
     func startFolderExport() {
         destinationMode = .folder
@@ -583,7 +662,16 @@ final class PhotoBackupViewModel: ObservableObject {
     }
 
     private func startWithSession(_ session: BackupSessionState?) {
-        guard canStart else { return }
+        guard canStart, !deletionSync.busy else { return }
+        let forwardService: ForwardSyncService?
+        do {
+            forwardService = destinationMode != .folder && sourceMode != .files
+                ? try deletionSync.service(server: immichServerURL, key: immichApiKey) : nil
+        } catch {
+            statusText = "删除同步绑定检查失败，请先检查服务器及安全状态。"
+            return
+        }
+        let resourceCapture = ForwardUploadCapture()
         isRunning = true
         isPaused = false
         runState.store(.running)
@@ -640,7 +728,6 @@ final class PhotoBackupViewModel: ObservableObject {
         defaults.set(albumSource.rawValue, forKey: "albumSource")
         defaults.set(Array(selectedAlbumIds), forKey: "selectedAlbumIds")
         defaults.set(immichSyncAlbums, forKey: "immichSyncAlbums")
-        defaults.set(immichUpdateChangedAssets, forKey: "immichUpdateChangedAssets")
         // Persist date filter settings
         // Ensure start <= end before persisting/using the values
         ensureDateOrder()
@@ -684,11 +771,11 @@ final class PhotoBackupViewModel: ObservableObject {
             folderExport = nil
         }
 
-        let immichUpload: ImmichUploadOptions?
+        var immichUpload: ImmichUploadOptions?
         switch destinationMode {
         case .immich, .both:
             if let url = URL(string: immichServerURL) {
-                let needsPrecheck = immichSyncAlbums || immichUpdateChangedAssets
+                let needsPrecheck = immichSyncAlbums
                 immichUpload = ImmichUploadOptions(
                     serverURL: url,
                     apiKey: immichApiKey,
@@ -698,7 +785,7 @@ final class PhotoBackupViewModel: ObservableObject {
                     uploadConcurrency: immichUploadConcurrency,
                     hashConcurrency: immichUploadConcurrency,
                     syncAlbums: immichSyncAlbums,
-                    updateChangedAssets: immichUpdateChangedAssets,
+                    updateChangedAssets: false,
                     syncMetadata: immichSyncMetadata || metadataSyncOnlyMode,
                     metadataSyncOnly: metadataSyncOnlyMode,
                     metadataOverwrite: immichMetadataOverwrite
@@ -710,8 +797,10 @@ final class PhotoBackupViewModel: ObservableObject {
             immichUpload = nil
         }
 
+        immichUpload?.allowUploads = macUploadEnabled
+
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
-        let tempDir = caches.appendingPathComponent("com.local.iphoto-backup-ui/tmp", isDirectory: true)
+        let tempDir = caches.appendingPathComponent(ImmiBridgeApplicationIdentity.dataDirectoryName, isDirectory: true).appendingPathComponent("tmp", isDirectory: true)
         let failedUploadsDir = failedUploadsDirectoryURL().appendingPathComponent(sessionToUse.sessionId, isDirectory: true)
         currentFailedUploadsDir = failedUploadsDir
         try? FileManager.default.createDirectory(at: failedUploadsDir, withIntermediateDirectories: true, attributes: nil)
@@ -769,18 +858,31 @@ final class PhotoBackupViewModel: ObservableObject {
         let timeoutValue = timeoutSeconds
         let sourceModeValue = sourceMode
         let immichUploadConfig = immichUpload
-        runningTask = Task.detached(priority: .userInitiated) { [exporter, photoOptions, folderExport, session, sessionToUse, runStateRef, managedTimeoutRef, customBookmarks, backupModeValue, dryRunValue, timeoutValue, sourceModeValue, immichUploadConfig, weak self] in
+        runningTask = Task.detached(priority: .userInitiated) { [exporter, photoOptions, folderExport, session, sessionToUse, runStateRef, managedTimeoutRef, customBookmarks, backupModeValue, dryRunValue, timeoutValue, sourceModeValue, immichUploadConfig, forwardService, resourceCapture, weak self] in
             // Capture self once at the start for Swift 6 compatibility
             let weakSelf = self
 
             do {
+                var safeOptions = photoOptions
+                let recordResource: (@Sendable (String, String, String, Bool, String) -> Void)?
+                if let forwardService, !dryRunValue {
+                    let preparation = try await forwardService.preview()
+                    safeOptions.immichUpload?.suppressedSourceIDs = preparation.catalog.suppressedSourceIDs
+                    // Replacement deletes bypass the reviewed forward plan; keep historical variants instead.
+                    safeOptions.immichUpload?.updateChangedAssets = false
+                    recordResource = { deviceID, remoteID, checksum, created, filename in
+                        resourceCapture.record(ForwardUploadEvent(deviceAssetID: deviceID, remoteID: remoteID, checksum: checksum, created: created, filename: filename))
+                    }
+                } else { recordResource = nil }
                 let result: PhotoBackupResult
                 if sourceModeValue == .files {
                     result = PhotoBackupResult(attemptedAssets: 0, completedAssets: 0, skippedAssets: 0, errorCount: 0, wasPaused: false)
                 } else {
                     result = try exporter.export(
-                        options: photoOptions,
+                        options: safeOptions,
                         progress: { event in
+                            if case .message(let message) = event { resourceCapture.observeErrorMessage(message) }
+                            if case .retrying = event { resourceCapture.recordFailure() }
                             Task { @MainActor in
                                 weakSelf?.handleProgress(event)
                             }
@@ -789,10 +891,18 @@ final class PhotoBackupViewModel: ObservableObject {
                             runStateRef.load()
                         },
                         sessionState: session,
-                        timeoutProvider: { managedTimeoutRef.load() }
+                        timeoutProvider: { managedTimeoutRef.load() },
+                        onResourcePersisted: recordResource
                     )
                 }
 
+                if let forwardService, !dryRunValue {
+                    try await forwardService.recordUploads(resourceCapture.snapshot())
+                    if result.errorCount > 0 || resourceCapture.hasFailures() || result.wasPaused || runStateRef.load() != .running {
+                        await forwardService.safety.reportFailure(DeletionSafetyError.unsafeObservation)
+                    }
+                    await weakSelf?.deletionSync.refresh()
+                }
                 var fileSummary: String? = nil
                 if !result.wasPaused,
                    runStateRef.load() != .cancelled,
@@ -962,11 +1072,18 @@ final class PhotoBackupViewModel: ObservableObject {
                             }
                         }
                     }
+                    if !result.wasPaused, runStateRef.load() == .running,
+                       !self.metadataSyncOnlyMode, self.errorCount == 0, result.errorCount == 0, !resourceCapture.hasFailures() {
+                        self.lastSuccessfulUploadAt = Date()
+                        self.defaults.set(self.lastSuccessfulUploadAt, forKey: "lastSuccessfulUploadAt")
+                    }
                     self.isRunning = false
                     self.isPaused = false
                     self.metadataSyncOnlyMode = false
                 }
             } catch {
+                await forwardService?.safety.reportFailure(error)
+                await weakSelf?.deletionSync.refresh()
                 await MainActor.run { [weakSelf] in
                     weakSelf?.isRunning = false
                     weakSelf?.isPaused = false
@@ -979,6 +1096,7 @@ final class PhotoBackupViewModel: ObservableObject {
     }
 
     func cancel() {
+        if deletionSync.state.catalog != nil { deletionSync.stop(reason:"停止 Mac 上传任务") }
         // "Stop" should be resumable: request a pause so the core exporter can persist session state.
         // This stops after the current item and saves resume data (vs hard-cancelling and losing state).
         runState.store(.paused)
@@ -992,6 +1110,7 @@ final class PhotoBackupViewModel: ObservableObject {
     }
 
     func pause() {
+        if deletionSync.state.catalog != nil { deletionSync.stop(reason:"暂停 Mac 上传任务") }
         runState.store(.paused)
         isPaused = true
         statusText = "Pausing…"
@@ -1035,8 +1154,12 @@ final class PhotoBackupViewModel: ObservableObject {
     }
 
     private func sessionStateFileURL() -> URL {
+        if let isolatedStateDirectory {
+            try? FileManager.default.createDirectory(at:isolatedStateDirectory,withIntermediateDirectories:true)
+            return isolatedStateDirectory.appendingPathComponent("session_state.json")
+        }
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let appDir = appSupport.appendingPathComponent("com.local.iphoto-backup-ui", isDirectory: true)
+        let appDir = appSupport.appendingPathComponent(ImmiBridgeApplicationIdentity.dataDirectoryName, isDirectory: true)
         try? FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
         return appDir.appendingPathComponent("session_state.json")
     }
@@ -1067,8 +1190,10 @@ final class PhotoBackupViewModel: ObservableObject {
     }
 
     func testImmich() {
-        guard !immichServerURL.isEmpty, !immichApiKey.isEmpty else { return }
+        guard executionAllowed else { immichTestStatus = "隔离预览：未连接服务"; return }
+        guard canCheckImmichCredential, !immichServerURL.isEmpty, !immichApiKey.isEmpty else { return }
         immichTestStatus = "Testing…"
+        lastImmichCheckAt = nil
         immichIsConnected = false
         showImmichConnectionError = false
         immichConnectionErrorMessage = ""
@@ -1087,10 +1212,15 @@ final class PhotoBackupViewModel: ObservableObject {
             showImmichConnectionError = true
             return
         }
+        guard TestEnvironmentBoundary.permitsConnection(base) else {
+            immichTestStatus = TestEnvironmentBoundary.productionAccess ? "地址不符合正式连接要求":"隔离测试版本拒绝此地址"
+            immichConnectionErrorMessage = TestEnvironmentBoundary.productionAccess ? "请使用 HTTPS，或可信局域网的 HTTP 私有 IP 地址。":DeletionSafetyError.testEnvironmentOnly.localizedDescription
+            return
+        }
         let apiKey = immichApiKey
         let apiBase = (base.lastPathComponent == "api") ? base : base.appendingPathComponent("api")
         var pingReq = URLRequest(url: apiBase.appendingPathComponent("server/ping"))
-        pingReq.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+        do {try ImmichAuthentication.apply(apiKey,to:&pingReq)} catch {immichTestStatus = error.localizedDescription;return}
 
         // URLSession on its own can fail with "Local network prohibited" without macOS
         // ever presenting the Local Network dialog — and until it is presented once, the
@@ -1113,17 +1243,28 @@ final class PhotoBackupViewModel: ObservableObject {
                         // first-run connection test does not fail before it is answered.
                         try? await Task.sleep(nanoseconds: 800_000_000)
                     }
-                    let (pingData, pingResp) = try await URLSession.shared.data(for: pingReq)
+                    let (pingData, pingResp) = try await URLSession.shared.data(for: pingReq, delegate: ForwardNoRedirectDelegate())
                     guard let http = pingResp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                         throw NSError(domain: "immich", code: (pingResp as? HTTPURLResponse)?.statusCode ?? -1)
                     }
                     _ = pingData
 
                     var meReq = URLRequest(url: apiBase.appendingPathComponent("users/me"))
-                    meReq.setValue(apiKey, forHTTPHeaderField: "x-api-key")
-                    let (_, meResp) = try await URLSession.shared.data(for: meReq)
+                    try ImmichAuthentication.apply(apiKey,to:&meReq)
+                    let (_, meResp) = try await URLSession.shared.data(for: meReq, delegate: ForwardNoRedirectDelegate())
                     guard let http2 = meResp as? HTTPURLResponse, (200...299).contains(http2.statusCode) else {
                         throw NSError(domain: "immich", code: (meResp as? HTTPURLResponse)?.statusCode ?? -2)
+                    }
+
+                    if TestEnvironmentBoundary.productionReadOnly {
+                        await MainActor.run { [weak self] in
+                            guard self?.immichServerURL == normalizedImmichURL, self?.immichApiKey == apiKey else {return}
+                            self?.immichTestStatus = TestEnvironmentBoundary.productionReadOnly ? "已连接（正式只读）":"已连接（正式）"
+                            self?.lastImmichCheckAt = Date();self?.immichIsConnected = true
+                            self?.showImmichConnectionError = false;self?.immichConnectionErrorMessage = ""
+                            self?.deletionSync.connectionCheckCompleted()
+                        }
+                        return
                     }
 
                     // Also test /assets/exist latency (use a random id, should come back quickly).
@@ -1138,11 +1279,11 @@ final class PhotoBackupViewModel: ObservableObject {
                     let existData = try JSONSerialization.data(withJSONObject: existBody, options: [])
                     var existReq = URLRequest(url: apiBase.appendingPathComponent("assets/exist"))
                     existReq.httpMethod = "POST"
-                    existReq.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+                    try ImmichAuthentication.apply(apiKey,to:&existReq)
                     existReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
                     existReq.httpBody = existData
                     let start = Date()
-                    let (_, existResp) = try await URLSession.shared.data(for: existReq)
+                    let (_, existResp) = try await URLSession.shared.data(for: existReq, delegate: ForwardNoRedirectDelegate())
                     let existStatus = (existResp as? HTTPURLResponse)?.statusCode ?? -3
                     // Immich v3 removed /assets/exist, so a 404 here means "v3 server", not
                     // "broken connection" — ping + users/me above already proved the server and
@@ -1153,7 +1294,9 @@ final class PhotoBackupViewModel: ObservableObject {
                     let ms = Int(Date().timeIntervalSince(start) * 1000)
 
                     await MainActor.run { [weak self] in
+                        guard self?.immichServerURL == normalizedImmichURL, self?.immichApiKey == apiKey else { return }
                         self?.immichTestStatus = "Connected (\(ms)ms)"
+                        self?.lastImmichCheckAt = Date()
                         self?.immichIsConnected = true
                         self?.showImmichConnectionError = false
                         self?.immichConnectionErrorMessage = ""
@@ -1161,6 +1304,7 @@ final class PhotoBackupViewModel: ObservableObject {
                     return
                 } catch {
                     lastError = error
+                    if (error as NSError).domain == "immich", [401,403].contains((error as NSError).code) {break}
                     if attempt < 3 {
                         await MainActor.run { [weak self] in
                             self?.immichTestStatus = "Testing… (\(attempt + 1)/3)"
@@ -1181,6 +1325,8 @@ final class PhotoBackupViewModel: ObservableObject {
             await MainActor.run { [weak self] in
                 guard let self = self else { return }
 
+                guard self.immichServerURL == normalizedImmichURL, self.immichApiKey == apiKey else { return }
+                self.lastImmichCheckAt = Date()
                 self.immichTestStatus = "Failed"
                 self.immichIsConnected = false
 
@@ -1192,17 +1338,24 @@ final class PhotoBackupViewModel: ObservableObject {
                     self.immichConnectionErrorMessage = """
                         Could not connect to your local Immich server.
 
-                        This may be because ImmiBridge needs permission to access your local network.
+                        This may be because PhotoWeft needs permission to access your local network.
 
-                        Open System Settings → Privacy & Security → Local Network and enable access for ImmiBridge, then try again.
+                        Open System Settings → Privacy & Security → Local Network and enable access for PhotoWeft, then try again.
 
-                        If ImmiBridge is not listed there at all, quit and reopen the app and test the connection again — macOS only adds an app to that list once it has asked for access.
+                        If PhotoWeft is not listed there at all, quit and reopen the app and test the connection again — macOS only adds an app to that list once it has asked for access.
 
                         Error: \(errorText)
                         """
                 } else {
                     self.showLocalNetworkPermissionNeeded = false
-                    self.immichConnectionErrorMessage = "Could not connect to Immich after 3 attempts.\n\n\(errorText)"
+                    let status = (lastError as NSError?)?.code
+                    if status == 401 {
+                        self.immichConnectionErrorMessage = ImmichAuthentication.isSession(apiKey) ? "登录会话已失效，请重新登录账户。":"认证失败（401）。API Key 输入框不能填写账户密码；请切换到账号密码登录，或填写 Immich 生成的 API Key。"
+                    } else if status == 403 {
+                        self.immichConnectionErrorMessage = "认证权限不足（403），请检查账户或 API Key 的权限。"
+                    } else {
+                        self.immichConnectionErrorMessage = "Could not connect to Immich after 3 attempts.\n\n\(errorText)"
+                    }
                 }
                 self.showImmichConnectionError = true
             }
@@ -1285,6 +1438,7 @@ final class PhotoBackupViewModel: ObservableObject {
             // Track upload/skip/error counts from messages
             // Count at asset level, not file level (Live Photos have multiple files per asset)
             if msg.hasPrefix("ERROR") {
+                if deletionSync.state.catalog != nil { deletionSync.stop(reason:"Mac 上传进度错误：\(msg)") }
                 appendError(msg)
             }
             if msg.hasPrefix("ERROR Immich upload failed") {
@@ -1431,8 +1585,9 @@ final class PhotoBackupViewModel: ObservableObject {
     }
 
     private func appSupportDirectoryURL() -> URL {
+        if let isolatedStateDirectory { return isolatedStateDirectory }
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let appDir = appSupport.appendingPathComponent("com.local.iphoto-backup-ui", isDirectory: true)
+        let appDir = appSupport.appendingPathComponent(ImmiBridgeApplicationIdentity.dataDirectoryName, isDirectory: true)
         try? FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true, attributes: nil)
         return appDir
     }
@@ -1521,7 +1676,7 @@ final class PhotoBackupViewModel: ObservableObject {
             }
 
             let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
-            let tempDir = caches.appendingPathComponent("com.local.iphoto-backup-ui/tmp", isDirectory: true)
+            let tempDir = caches.appendingPathComponent(ImmiBridgeApplicationIdentity.dataDirectoryName, isDirectory: true).appendingPathComponent("tmp", isDirectory: true)
 
             let options = PhotoBackupOptions(
                 folderExport: FolderExportOptions(destination: destination),
@@ -1583,7 +1738,7 @@ final class PhotoBackupViewModel: ObservableObject {
         // Clear temp cache
         do {
             let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
-            let tmpDir = caches.appendingPathComponent("com.local.iphoto-backup-ui/tmp", isDirectory: true)
+            let tmpDir = caches.appendingPathComponent(ImmiBridgeApplicationIdentity.dataDirectoryName, isDirectory: true).appendingPathComponent("tmp", isDirectory: true)
             if FileManager.default.fileExists(atPath: tmpDir.path) {
                 try FileManager.default.removeItem(at: tmpDir)
                 messages.append("Reset: cleared temp cache")
@@ -1692,6 +1847,7 @@ final class PhotoBackupViewModel: ObservableObject {
     }
 
     private func fetchThumbnail(localIdentifier: String, label: String) {
+        guard executionAllowed, TestEnvironmentBoundary.photosReadsAllowed() else { return }
         let fetch = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
         guard let asset = fetch.firstObject else { return }
 

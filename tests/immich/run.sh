@@ -7,13 +7,26 @@
 #
 # Each version gets a throwaway stack, a real API key, and both harnesses compiled
 # against the CURRENT Core sources. Requires docker, python3, swiftc.
-set -uo pipefail
+set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")"
 ROOT="$(cd ../.. && pwd)"
 CORE="$ROOT/ImmiBridge/ImmiBridge/Core"
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+ACTIVE_SLUG=""
+ACTIVE_TAG=""
+ACTIVE_PORT=""
+PROXY_PID=""
+FAULT_PID=""
+cleanup() {
+    if [ -n "$PROXY_PID" ]; then kill "$PROXY_PID" 2>/dev/null || true; fi
+    if [ -n "$FAULT_PID" ]; then kill "$FAULT_PID" 2>/dev/null || true; fi
+    if [ -n "$ACTIVE_SLUG" ]; then
+        IMMICH_TAG="$ACTIVE_TAG" IMMICH_PORT="$ACTIVE_PORT" docker compose -f compose.yml -p "$ACTIVE_SLUG" down -v >/dev/null 2>&1 || true
+    fi
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
 
 VERSIONS=("$@")
 [ ${#VERSIONS[@]} -eq 0 ] && VERSIONS=(v2.5.6 v3.0.3 v3.1.0)
@@ -34,22 +47,26 @@ cp "$CORE"/*.swift "$WORK/core/"
 cat pipeline_harness/shim.swift >> "$WORK/core/PhotoBackupCore.swift"
 swiftc -O -o "$WORK/pipeline_harness" pipeline_harness/main.swift "$WORK/core"/*.swift 2>"$WORK/build2.log" || {
     echo "pipeline harness failed to build:"; grep error "$WORK/build2.log" | head; exit 1; }
-echo "  both harnesses built"
+swiftc -O -parse-as-library -o "$WORK/deletion_harness" deletion_harness/main.swift "${CORE_SRCS[@]}" 2>"$WORK/build3.log" || {
+    echo "deletion harness failed to build:"; rg 'error:' "$WORK/build3.log" | head; exit 1; }
+echo "  all three harnesses built"
 
 i=0
 for TAG in "${VERSIONS[@]}"; do
-    PORT=$((2400 + i * 10))
+    PORT=$((32400 + i * 10))
+    [ "$PORT" -le 32498 ] || { echo "Too many versions for isolated test port range"; exit 1; }
     PROXY=$((PORT + 1))
-    SLUG="immich-test-$(echo "$TAG" | tr -d 'v.')"
+    SLUG="immich-safety-test-$$-$RANDOM-$i"
+    ACTIVE_SLUG="$SLUG"; ACTIVE_TAG="$TAG"; ACTIVE_PORT="$PORT"
     i=$((i + 1))
 
     say "=== $TAG (api :$PORT, proxy :$PROXY) ==="
-    IMMICH_TAG="$TAG" IMMICH_PORT="$PORT" docker compose -f compose.yml -p "$SLUG" up -d >/dev/null 2>&1
+    IMMICH_TAG="$TAG" IMMICH_PORT="$PORT" docker compose -f compose.yml -p "$SLUG" up -d --pull never >/dev/null 2>&1
 
     printf '  waiting for server'
     UP=0
     for _ in $(seq 1 90); do
-        if [ "$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:$PORT/api/server/ping" 2>/dev/null)" = "200" ]; then
+        if [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/server/ping" 2>/dev/null)" = "200" ]; then
             UP=1; break
         fi
         printf '.'; sleep 4
@@ -61,21 +78,22 @@ for TAG in "${VERSIONS[@]}"; do
         continue
     fi
 
-    MAJOR=$(curl -s "http://localhost:$PORT/api/server/version" | python3 -c 'import json,sys; print(json.load(sys.stdin)["major"])')
-    KEY=$(python3 getkey.py "http://localhost:$PORT")
+    MAJOR=$(curl -s "http://127.0.0.1:$PORT/api/server/version" | python3 -c 'import json,sys; print(json.load(sys.stdin)["major"])')
+    KEY=$(python3 getkey.py "http://127.0.0.1:$PORT")
     echo "  major=$MAJOR"
 
     # Recording proxy: Immich does not request-log by default, so sitting in the path is
     # the only trustworthy way to prove which endpoints the client actually hits.
     LOG="$WORK/wire-$TAG.log"
-    python3 proxy.py "$PROXY" "http://localhost:$PORT" "$LOG" >/dev/null 2>&1 &
+    python3 proxy.py "$PROXY" "http://127.0.0.1:$PORT" "$LOG" >/dev/null 2>&1 &
     PROXY_PID=$!
     sleep 2
 
-    "$WORK/client_harness" "http://localhost:$PROXY" "$KEY" "$MAJOR" || FAILED=1
-    "$WORK/pipeline_harness" "http://localhost:$PORT" "$KEY" "$MAJOR" || FAILED=1
+    "$WORK/client_harness" "http://127.0.0.1:$PROXY" "$KEY" "$MAJOR" || FAILED=1
+    "$WORK/pipeline_harness" "http://127.0.0.1:$PORT" "$KEY" "$MAJOR" || FAILED=1
 
-    kill $PROXY_PID 2>/dev/null
+    kill "$PROXY_PID" 2>/dev/null || true
+    PROXY_PID=""
 
     # The whole point of the change: v3 must never touch the endpoints it removed, and
     # v2 must still use them. Anything else means the version gate regressed.
@@ -99,7 +117,29 @@ for TAG in "${VERSIONS[@]}"; do
         fi
     fi
 
+    # This newly created project owns every fixture asset and volume. The deletion proxy
+    # refuses force=true, multiple IDs and IDs outside this harness's upload allowlist.
+    FIXTURE="$WORK/fixture-$TAG"
+    mkdir -p "$FIXTURE"
+    touch "$FIXTURE/disposable-fixture"
+    CONTROL="$FIXTURE/fault-control.json"
+    printf '%s' '{"mode":"normal","allowedIDs":[]}' > "$CONTROL"
+    FAULT_LOG="$FIXTURE/deletion-wire.jsonl"
+    touch "$FAULT_LOG"
+    python3 fault_proxy.py "$((PORT + 2))" "http://127.0.0.1:$PORT" "$FAULT_LOG" "$CONTROL" >"$FIXTURE/proxy.log" 2>&1 &
+    FAULT_PID=$!
+    sleep 1
+    "$WORK/deletion_harness" "http://127.0.0.1:$((PORT + 2))" "$KEY" "$FIXTURE" "$CONTROL" "$FAULT_LOG" || FAILED=1
+    kill "$FAULT_PID" 2>/dev/null || true
+    FAULT_PID=""
+    if [ -n "${IMMIBRIDGE_TEST_ARTIFACTS:-}" ]; then
+        mkdir -p "$IMMIBRIDGE_TEST_ARTIFACTS"
+        cp "$FAULT_LOG" "$IMMIBRIDGE_TEST_ARTIFACTS/deletion-wire-$TAG.jsonl"
+        cp "$FIXTURE/proxy.log" "$IMMIBRIDGE_TEST_ARTIFACTS/deletion-proxy-$TAG.log"
+    fi
+
     IMMICH_TAG="$TAG" IMMICH_PORT="$PORT" docker compose -f compose.yml -p "$SLUG" down -v >/dev/null 2>&1
+    ACTIVE_SLUG=""
 done
 
 say "$([ $FAILED -eq 0 ] && echo 'ALL VERSIONS PASSED' || echo 'FAILURES — see above')"

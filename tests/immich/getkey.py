@@ -1,12 +1,17 @@
 """Admin-signup + API-key bootstrap for a fresh throwaway Immich stack.
 
-    python3 getkey.py http://localhost:2400   ->  prints an API key
+    python3 getkey.py http://127.0.0.1:32400   ->  prints an API key
 
-v3 requires an explicit `permissions` list on api-keys; v2 rejects the field.
-Try the v3 shape first, fall back to the v2 shape.
+The tested v2.5.6 and v3 builds require explicit API-key permissions.
+Try that shape first, retaining a compatibility fallback for older fixtures.
 """
-import json,sys,urllib.request,urllib.error,uuid
+import json,sys,urllib.request,urllib.error,urllib.parse,uuid
 BASE=sys.argv[1]
+endpoint=urllib.parse.urlsplit(BASE)
+if (endpoint.scheme != "http" or endpoint.hostname not in ("127.0.0.1", "localhost", "::1")
+        or endpoint.port is None or not 32400 <= endpoint.port <= 32499
+        or endpoint.username or endpoint.password or endpoint.query or endpoint.fragment):
+    raise SystemExit("Refusing non-isolated endpoint: use a newly created local test stack on ports 32400-32499")
 def req(m,p,b=None,tok=None):
     h={"Content-Type":"application/json"}
     if tok: h["Authorization"]="Bearer "+tok

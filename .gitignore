@@ -68,3 +68,9 @@ test_export/
 
 # Claude Code
 .claude/
+
+# Isolated review and test artifacts
+/work/
+/outputs/
+/forward-safety*.json
+/control-endpoint.json

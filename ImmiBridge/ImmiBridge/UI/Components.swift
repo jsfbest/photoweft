@@ -40,7 +40,7 @@ struct SectionHeader: View {
             Image(systemName: systemName)
                 .font(.system(.headline, design: .rounded))
                 .foregroundStyle(DesignSystem.Colors.accentPrimary)
-            Text(title)
+            Text(UIStrings.display(title))
                 .font(.system(.title3, design: .rounded).bold())
                 .foregroundStyle(DesignSystem.Colors.textPrimary.opacity(0.92))
             Spacer()
@@ -110,7 +110,7 @@ struct BackupCardView<Content: View>: View {
                 if let leadingIcon {
                     leadingIcon
                 }
-                Text(title)
+                Text(UIStrings.display(title))
                     .font(.system(.title, design: .rounded).bold())
                     .foregroundStyle(DesignSystem.Colors.textPrimary.opacity(0.92))
 

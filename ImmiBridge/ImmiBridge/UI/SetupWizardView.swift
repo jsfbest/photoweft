@@ -88,7 +88,7 @@ struct SetupWizardView: View {
                     .font(DesignSystem.Typography.header)
                     .foregroundStyle(DesignSystem.Colors.textPrimary)
 
-                Text("ImmiBridge needs access to your Photos library to back up your photos and videos.")
+                Text("PhotoWeft needs access to your Photos library to back up your photos and videos.")
                     .font(.system(.body, design: .rounded))
                     .foregroundStyle(DesignSystem.Colors.textSecondary)
                     .multilineTextAlignment(.center)

@@ -28,7 +28,7 @@ func makeJPEG(tag: String) -> Data {
     return d
 }
 
-let client = ImmichClient(serverURL: base, apiKey: apiKey)
+let client = ImmichClient(serverURL: base, apiKey: apiKey, allowUploads: true)
 
 func serverTotal() -> Int {
     var req = URLRequest(url: base.appendingPathComponent("api/assets/statistics"))

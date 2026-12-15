@@ -11,7 +11,7 @@ to keep that from regressing.
 ```
 
 Needs `docker`, `python3`, `swiftc`. Each version gets a throwaway stack on its own
-port, and both harnesses are compiled against the **current** `Core/*.swift` — so
+port, and all three harnesses are compiled against the **current** `Core/*.swift` — so
 these test the shipping code, not a re-implementation of it.
 
 ## What the v3 API changed
@@ -40,7 +40,7 @@ v2-only endpoints are the dangerous ones, so "unsure" must never unlock them.
 
 - `compose.yml` — one parameterized stack (`IMMICH_TAG`, `IMMICH_PORT`). ML disabled;
   nothing here exercises it and it pulls gigabytes.
-- `run.sh` — builds the harnesses, runs the matrix, asserts the wire log.
+- `run.sh` — builds the upload, pipeline and deletion harnesses, runs the matrix, asserts the wire log.
 - `client_harness/` — drives the real `ImmichClient`: version probe, v2 gates, upload
   field construction, visibility round-trip, metadata targeting.
 - `pipeline_harness/` — drives the real `ImmichUploadPipeline` **twice** over the same
@@ -57,3 +57,40 @@ v2-only endpoints are the dangerous ones, so "unsure" must never unlock them.
 ## Adding a new Immich version
 
 `./run.sh v3.2.0`. If it passes, add the tag to the default matrix in `run.sh`.
+
+## Forward deletion acceptance (disposable instances only)
+
+The matrix now also compiles `deletion_harness/main.swift` against the current Core
+sources and runs it through `fault_proxy.py`. It creates random synthetic JPEGs and
+an encoded MOV, uploads only to each newly created throwaway project, and exercises
+real soft deletion and restoration. It never reads PhotoKit or existing user media.
+
+The fault proxy binds loopback in the isolated 32400–32499 range. Every delete/restore
+must name exactly one ID from this harness's own upload allowlist; force deletion is
+rejected. No endpoint empties trash. Only each test project's private volumes are
+removed during cleanup. Existing containers and port 2283 are outside this suite.
+Images must already be cached (`--pull never`); no production connection or automatic
+container upgrade is involved.
+
+The acceptance cases cover matching without adoption, Dry Run, ID/checksum preserving
+restore, shared source references, manual restore conflicts, source changes, permission
+failure, error before forwarding, response loss after a successful server write, actual
+URLSession timeout after a successful write, restart journalling, read-only reconciliation,
+rolling mass-deletion protection, linked still/MOV restoration, account changes, disabled
+trash and retention below seven days. The Live Photo fixture uses the real upload API's
+explicit pairing field; it does not replace acceptance of Apple's exported Live Photos.
+
+To retain sanitized request traces (no credentials, response bodies or real media):
+
+```bash
+IMMIBRIDGE_TEST_ARTIFACTS="$PWD/artifacts" ./run.sh
+```
+
+Unit tests also kill a separate test process with SIGKILL at the backend write boundary,
+then load the actual persisted state and verify that an unconfirmed intent cannot resume.
+Run these with `swift test --filter ProcessCrashTests` from the repository root.
+
+A test-only secondary user is created under `/api/admin/users` using the disposable
+admin login. This setup uses the versioned server's administrative API, independent of
+any production user's credentials. Native local signing/IPC and PhotoKit/iCloud acceptance
+are separate from the Docker matrix.

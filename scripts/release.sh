@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+echo "PhotoWeft release signing/notarization is not configured. Use scripts/build_formal_app.sh for a local build." >&2
+exit 2
+# The upstream release implementation below is retained for reference only.
+
 # Release script for ImmiBridge
 # Creates a notarized DMG for GitHub distribution
 #

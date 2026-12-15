@@ -1,108 +1,74 @@
-<p align="center">
-  <img src="./assets/icon-transparent.png" alt="ImmiBridge" width="128">
-</p>
+# PhotoWeft
 
-<h1 align="center">ImmiBridge</h1>
+PhotoWeft is a macOS menu-bar app that links Apple Photos to an existing [Immich](https://immich.app) library and synchronizes source deletions and restores.
 
-<p align="center">
-  <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
-  <a href="https://www.apple.com/macos/"><img src="https://img.shields.io/badge/macOS-12.0+-blue.svg" alt="macOS"></a>
-</p>
+**Forked from [Emery Silberman’s ImmiBridge](https://github.com/emerysilb/immibridge).** PhotoWeft is an independent downstream project, not an official Immich client or an upstream ImmiBridge release. The upstream Git history and [MIT license](LICENSE) are preserved. See [provenance](UPSTREAM.md).
 
-<p align="center">
-  <a href="https://github.com/emerysilb/immibridge/releases/"><img src="https://img.shields.io/badge/Download-Latest%20Release-blue?style=for-the-badge" alt="Download latest release"></a>
-</p>
+## How it works
 
-Back up your Apple Photos library to a folder organized by capture date, or directly to an [Immich](https://immich.app) server. Exports originals (including Live Photo paired videos) and optionally rendered edits.
+1. Upload new photos and videos with an official Immich client.
+2. PhotoWeft reads Apple Photos and associates assets using checksums and account ownership, including Live Photo resource variants and burst selection.
+3. After you explicitly enable deletion sync, confirmed Apple Photos deletions move verified corresponding Immich assets into its trash.
+4. Restoring a source photo can restore an asset previously trashed by PhotoWeft, subject to safety checks.
 
-<p align="center">
-  <img src="./assets/screenshot.png" alt="ImmiBridge Screenshot" width="700">
-</p>
+Reverse deletion into Apple Photos is not implemented. Mac upload/export functionality is retained from ImmiBridge; its upload switch is independent and defaults **off**. Associations automatically join management; matching alone never authorizes deletion.
 
-## Features
+## Safety and operation
 
-- Export photos to local folders organized by date
-- Upload directly to Immich photo servers
-- Incremental, full, or mirror backup modes
-- Filter by albums, media type, or date
-- Pause and resume backups
-- Scheduled automatic backups
-- Menu bar integration
-- iCloud photo download with progress tracking
-- Metadata-only sync (update metadata without re-uploading files)
-- Automatic updates via Sparkle
+- Explicit PhotoKit deletion evidence, account/library scope, checksum and reference checks are required.
+- Unexpected errors stop subsequent deletions. Read-only transient requests get at most three attempts; writes are never automatically resent.
+- Bulk deletion freezes the entire plan for review. Rolling window/percentage and optional daily safeguards are configurable.
+- Only soft deletion is exposed; Immich trash must retain assets for at least seven days. Trash is not a backup.
+- Requests are journalled before sending; uncertain outcomes require reconciliation.
+- Restarting the app disables deletion permission. Discarding a preview preserves safety pauses.
+- State, mappings and hashes survive upgrades. Existing installations must retain their bundle identity or use an explicit migration.
 
-## Installation
+The interface supports English and Simplified Chinese, with Overview, Association, Deletion & Recovery, Connection, Advanced and Settings pages. GUI and CLI control one engine over a private local socket. See [CLI usage](docs/cli.md), [safety design](docs/deletion-safety.md) and [testing](docs/acceptance-tests.md).
 
-### Download (Recommended)
+## Build
 
-1. Download `ImmiBridge-x.x.x.dmg` from the [Releases](../../releases) page
-2. Open the DMG and drag ImmiBridge to your Applications folder
-3. Launch ImmiBridge from Applications
-4. Grant Photos access when prompted
-
-### Build from Source
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for detailed build instructions.
-
-**Quick start:**
+Requires macOS 13+, Xcode and Python 3. No signed/notarized PhotoWeft release is available yet; upstream ImmiBridge downloads are a different product.
 
 ```bash
-# Clone the repository
-git clone https://github.com/emerysilb/immibridge.git
-cd immibridge
-
-# Open in Xcode
-open ImmiBridge/ImmiBridge.xcodeproj
+git clone https://github.com/jsfbest/photoweft.git
+cd photoweft
+./scripts/build_formal_app.sh
 ```
 
-### Building Signed Releases
+This creates `build/PhotoWeft.app`; it does not install or start it. A formal build can access production services, but runtime deletion and upload controls still apply. New installations default to `org.photoweft.app`.
 
-To build a notarized DMG for distribution, you need an Apple Developer ID certificate ($99/year). See [CONTRIBUTING.md](CONTRIBUTING.md#creating-a-signed-release) for details.
+```bash
+# For your own identity or a compatible existing installation:
+BUNDLE_ID=org.example.PhotoWeft OUTPUT_APP_DIR=build/PhotoWeft.app ./scripts/build_formal_app.sh
+```
 
-## Usage
+Default Xcode/source builds use an isolated test boundary. `IMMIBRIDGE_READ_ONLY` permits production reads but locks mutations; `IMMIBRIDGE_FORMAL` enables production-capable behavior. Local ad-hoc signing can require Photos and Keychain authorization again after updates. Developer ID signing and notarization remain separate distribution work.
 
-Launch ImmiBridge and configure:
+```bash
+./scripts/photoweft status --json
+./scripts/photoweft settings get
+```
 
-1. **Source**: Choose Photos library and/or custom folders
-2. **Destination**: Local folder and/or Immich server
-3. **Options**: Backup mode, filters, scheduling
+## Tests
 
-### Backup Modes
+```bash
+swift test
+./tests/safety/run.sh
+./tests/formal/run.sh
+./tests/readonly/run.sh
+./tests/immich/run.sh
+```
 
-| Mode | Exports | Uses Manifest | Deletes from Destination |
-|------|---------|---------------|--------------------------|
-| **Smart Incremental** | Only new/changed files | Yes | No |
-| **Full** | Everything, every time | No | No |
-| **Mirror** | Only new/changed files | Yes | Yes (orphaned files) |
-
-### Immich Integration
-
-To connect to your Immich server:
-
-1. Go to the **Destination** tab
-2. Enter your Immich server URL (e.g., `http://192.168.1.100:2283`)
-3. Enter your API key (generate one in Immich under User Settings → API Keys)
-4. Click **Test Connection**
-
-**Features:**
-- Uses SHA1 checksums to avoid duplicate uploads
-- Live Photos are uploaded as paired video + still image
-- Supports album syncing to Immich
-
-## Permissions
-
-On first run, macOS will prompt for:
-
-- **Photos access**: Required to read your photo library
-- **Local network access**: Required if your Immich server is on your local network
-
-If you deny a permission, re-enable it in **System Settings → Privacy & Security**.
+The last command creates disposable loopback Docker services. Never use production credentials or a production Photos library for destructive tests. Current integration fixtures cover Immich v2.5.6, v3.0.3 and v3.1.0. Passing tests does not guarantee every media, OS, permission or server scenario.
 
 ## Contributing
 
-Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
+See [CONTRIBUTING.md](CONTRIBUTING.md). General fixes suitable for ImmiBridge should be proposed separately upstream; the deletion-sync product direction stays in PhotoWeft. Please do not attach credentials, private databases or unredacted photo identifiers to issues.
+
+## 中文说明
+
+PhotoWeft 从 ImmiBridge 派生，用于持续关联 Apple Photos 和既有 Immich 图库，并在明确开启后同步 Apple Photos 的删除与恢复。新增上传通常交给官方 Immich 客户端，Mac 上传独立且默认关闭。删除只移入回收站，异常停删，大量删除需审核；不会把 Immich 删除反向写入 Apple Photos。升级保留数据库，进程重启后需重新许可删除。请先备份，并阅读安全与测试文档。
 
 ## License
 
-MIT License - see [LICENSE](LICENSE) for details.
+MIT. Original ImmiBridge copyright notices are preserved; see [LICENSE](LICENSE).

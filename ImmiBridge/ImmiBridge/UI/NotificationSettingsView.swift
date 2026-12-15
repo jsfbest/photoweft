@@ -6,7 +6,7 @@ struct NotificationSettingsView: View {
 
     var body: some View {
         BackupCardView(
-            title: "Notifications",
+            title: "通知",
             badge: notificationBadge,
             isDisabled: false
         ) {
@@ -16,11 +16,11 @@ struct NotificationSettingsView: View {
                     HStack {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
-                        Text("Notifications are not enabled")
+                        Text("系统通知尚未启用")
                             .font(.system(.body, design: .rounded))
                             .foregroundStyle(DesignSystem.Colors.textPrimary)
                         Spacer()
-                        Button("Enable") {
+                        Button("启用") {
                             if notifications.authorizationStatus == .notDetermined {
                                 notifications.requestAuthorization()
                             } else {
@@ -41,20 +41,20 @@ struct NotificationSettingsView: View {
                 // Notification toggles
                 VStack(alignment: .leading, spacing: 12) {
                     NotificationToggle(
-                        title: "Backup Started",
-                        description: "Notify when a scheduled backup begins",
+                        title: "Mac 上传开始",
+                        description: "仅用于独立 Mac 上传任务",
                         isOn: $notifications.notifyOnStart
                     )
 
                     NotificationToggle(
-                        title: "Backup Completed",
-                        description: "Notify when backup finishes with summary",
+                        title: "Mac 上传完成",
+                        description: "仅用于独立 Mac 上传任务的结果",
                         isOn: $notifications.notifyOnCompletion
                     )
 
                     NotificationToggle(
-                        title: "Errors & Issues",
-                        description: "Notify on errors or skipped backups",
+                        title: "安全暂停与错误",
+                        description: "包含匹配或删除异常、超出删除警报阈值",
                         isOn: $notifications.notifyOnError
                     )
                 }
@@ -90,10 +90,10 @@ struct NotificationToggle: View {
                 .labelsHidden()
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(title)
+                Text(UIStrings.display(title))
                     .font(.system(.body, design: .rounded))
                     .foregroundStyle(DesignSystem.Colors.textPrimary)
-                Text(description)
+                Text(UIStrings.display(description))
                     .font(.system(.caption, design: .rounded))
                     .foregroundStyle(DesignSystem.Colors.textSecondary)
             }

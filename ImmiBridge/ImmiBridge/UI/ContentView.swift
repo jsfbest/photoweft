@@ -2,43 +2,116 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
+enum WorkspacePage: String, CaseIterable, Identifiable {
+    case overview, association, deletion, connection, advanced, settings, uploads
+    var id: String {rawValue}
+    var title: String {switch self {case .overview:return "Overview";case .association:return "Association";case .deletion:return "Deletion & Recovery";case .connection:return "Connection";case .advanced:return "Advanced";case .settings:return "Settings";case .uploads:return "Mac Upload"}}
+    var symbol: String {switch self {case .overview:return "square.grid.2x2";case .association:return "link";case .deletion:return "trash";case .connection:return "network";case .advanced:return "slider.horizontal.3";case .settings:return "gearshape";case .uploads:return "arrow.up.circle"}}
+}
+
 struct ContentView: View {
+    @State private var selectedPage: WorkspacePage? = .overview
+    init(initialPage: WorkspacePage? = nil) {
+        _selectedPage = State(initialValue:initialPage ?? .overview)
+    }
+    @AppStorage("interfaceLanguage") private var interfaceLanguage = "system"
     @EnvironmentObject private var model: PhotoBackupViewModel
     @EnvironmentObject private var scheduler: BackupScheduler
     @State private var immichAutoTestTask: Task<Void, Never>?
     @State private var isLogDrawerOpen: Bool = false
     @State private var showErrorsSheet: Bool = false
-    @State private var showResetConfirm: Bool = false
-    @State private var wipeManifestOnReset: Bool = true
+    @State private var connectionExpanded = TestEnvironmentBoundary.productionAccess
+
+    @ViewBuilder private var workspaceContent: some View {
+                    switch selectedPage ?? .overview {
+                    case .overview:
+                        RuntimeStatusView(sync:model.deletionSync,compact:true)
+                        if let c = model.deletionSync.state.catalog, let m = c.matching {
+                            let p = m.progress(in:c)
+                            GroupBox("Library overview") {
+                                VStack(alignment:.leading,spacing:14) {
+                                    ProgressView(value:p.fractionComplete,total:1)
+                                    Text("已核对 \(p.completedSources) / \(p.totalSources) 个项目")
+                                    HStack(spacing:32) {
+                                        Label("\(p.unassociatedSources ?? 0) unassociated",systemImage:"photo")
+                                        Label("\(p.missingPairSources ?? 0) incomplete pairs",systemImage:"livephoto")
+                                    }
+                                    Button("查看关联进度") {selectedPage = .association}
+                                }.frame(maxWidth:.infinity,alignment:.leading).padding(12)
+                            }
+                        }
+                        if model.deletionSync.state.pausedReason != nil {
+                            Button("查看暂停原因与处理项") {selectedPage = .deletion}.buttonStyle(.borderedProminent)
+                        }
+                    case .association: ForwardSyncView(sync:model.deletionSync,page:.association)
+                    case .deletion: ForwardSyncView(sync:model.deletionSync,page:.deletion)
+                    case .connection: connectionStatusCard
+                    case .advanced: ForwardSyncView(sync:model.deletionSync,page:.advanced)
+                    case .settings:
+                        GroupBox("Interface") {
+                            Picker("Language",selection:$interfaceLanguage) {
+                                Text("System default").tag("system")
+                                Text("English").tag("en")
+                                Text("简体中文").tag("zh-Hans")
+                            }.pickerStyle(.segmented).padding(12)
+                        }
+                        GroupBox("Mac Upload") {
+                            VStack(alignment:.leading,spacing:10) {
+                                Toggle("允许 Mac 上传／补传（独立功能，默认关闭）",isOn:$model.macUploadEnabled).disabled(TestEnvironmentBoundary.productionReadOnly)
+                                Text("New media is normally uploaded by the official Immich client. This switch only controls PhotoWeft uploads.").font(.caption).foregroundStyle(.secondary)
+                            }.padding(12)
+                        }
+                        GroupBox("Notifications") {NotificationSettingsView().padding(12)}
+                    case .uploads:
+                        Text("这些选项仅影响独立上传，不改变持续匹配和删除规则；上传不会自动替换删除已有资产。")
+                        HStack(alignment:.top,spacing:26) {sourcesCard;destinationsCard}
+                        ScheduleSettingsView()
+                        Button("执行 Mac 上传任务") {model.start()}.disabled(!model.canStart)
+                    }
+    }
 
     var body: some View {
+        HStack(spacing:0) {
+            VStack(alignment:.leading,spacing:8) {
+                Text("PhotoWeft").font(.title3.weight(.semibold)).padding(.vertical,12)
+                ForEach(WorkspacePage.allCases.filter {$0 != .uploads || model.macUploadEnabled || model.isRunning}) {page in
+                    Button {selectedPage = page} label: {
+                        Label(LocalizedStringKey(page.title),systemImage:page.symbol)
+                            .frame(maxWidth:.infinity,alignment:.leading).padding(10)
+                            .background((selectedPage ?? .overview) == page ? DesignSystem.Colors.accentPrimary.opacity(0.22):Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius:8))
+                    }.buttonStyle(.plain)
+                }
+                Spacer()
+            }.padding(16).frame(width:200).frame(maxHeight:.infinity).background(DesignSystem.Colors.windowBackground)
+        Divider()
         ZStack(alignment: .bottom) {
             DashboardBackground()
                 .ignoresSafeArea()
 
             ScrollView {
                 VStack(spacing: 22) {
-                    HStack(alignment: .top, spacing: 26) {
-                        sourcesCard
-                        destinationsCard
-                    }
-
-                    HStack(alignment: .top, spacing: 26) {
-                        ScheduleSettingsView()
-                        NotificationSettingsView()
-                    }
-
+                    workspaceContent
                     Spacer(minLength: 0)
                 }
                 .padding(28)
             }
+            .safeAreaInset(edge: .top) { topTitleBar }
             .safeAreaInset(edge: .bottom) {
                 VStack(spacing: 12) {
-                    runBackupNowButton
-                        .frame(width: 420)
-                        .frame(maxWidth: .infinity)
+                    if selectedPage == .association {
+                        runBackupNowButton.frame(maxWidth:360).frame(maxWidth:.infinity)
+                    }
 
-                    progressStrip
+                    if model.macUploadEnabled || model.isRunning {
+                        progressStrip
+                    } else {
+                        HStack {
+                            Text(UIStrings.display(model.deletionSync.busy ? model.deletionSync.activity : "匹配与删除独立控制 · 默认不上传")).font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Button("查看日志") { isLogDrawerOpen.toggle() }
+                        }
+                    }
                 }
                 .padding(.horizontal, 24)
                 .padding(.top, 12)
@@ -54,24 +127,10 @@ struct ContentView: View {
                 }
             }
 
-            topTitleBar
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                .zIndex(10)
-
             CollapsibleBottomDrawer(isOpen: $isLogDrawerOpen, height: 300) {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 12) {
                         Spacer()
-                        Toggle("Wipe manifest DB", isOn: $wipeManifestOnReset)
-                            .toggleStyle(.switch)
-                            .disabled(model.isRunning)
-                            .help("Deletes the destination manifest database so the next run behaves like a full re-export (for folder backups).")
-                        Button("Reset…") {
-                            showResetConfirm = true
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(.red)
-                        .disabled(model.isRunning)
                         HStack(spacing: 8) {
                             Text("Timeout (sec)")
                                 .foregroundStyle(DesignSystem.Colors.textSecondary)
@@ -113,30 +172,35 @@ struct ContentView: View {
             .onChange(of: isLogDrawerOpen) { isOpen in
                 model.setLogVisible(isOpen)
             }
-            .alert("Reset and start fresh?", isPresented: $showResetConfirm) {
-                Button("Reset", role: .destructive) {
-                    model.resetAndStartFresh(wipeManifestDatabase: wipeManifestOnReset)
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text(wipeManifestOnReset
-                     ? "This clears local resume state, temp files, and deletes the destination manifest database (if a folder destination is set)."
-                     : "This clears local resume state and temp files. The destination manifest database will be kept.")
-            }
         }
+        }
+        .environment(\.locale,UIStrings.locale(for:interfaceLanguage))
+        .tint(DesignSystem.Colors.accentPrimary)
+        .onChange(of:interfaceLanguage) { _ in NotificationCenter.default.post(name:Notification.Name("PhotoWeftLanguageChanged"),object:nil) }
         .preferredColorScheme(.dark)
         .frame(minWidth: 900, minHeight: 750)
         .onAppear {
+            model.deletionSync.bindAutomatic(to:model)
+            #if IMMIBRIDGE_GUI_PREVIEW
+            if let name = UserDefaults.standard.string(forKey:"previewPage"), let page = WorkspacePage(rawValue:name) {selectedPage = page}
+            #endif
+            connectionExpanded = model.deletionSync.state.catalog == nil
             model.refreshPhotosAuthorizationStatus()
             model.checkForResumableSession()
             model.setLogVisible(isLogDrawerOpen)
             scheduleImmichAutoTest()
             scheduler.bind(to: model)
         }
+        .onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)) { _ in
+            model.deletionSync.refreshAndRecheckPrerequisites()
+        }
         .onChange(of: model.destinationMode) { newMode in
             if newMode == .immich || newMode == .both {
                 scheduleImmichAutoTest()
             }
+        }
+        .onChange(of:model.macUploadEnabled) { enabled in
+            if !enabled && selectedPage == .uploads {selectedPage = .settings}
         }
         .onChange(of: model.immichApiKey) { _ in
             scheduleImmichAutoTest()
@@ -157,7 +221,7 @@ struct ContentView: View {
                 Button("OK", role: .cancel) {}
             }
         } message: {
-            Text(model.immichConnectionErrorMessage)
+            Text(UIStrings.display(model.immichConnectionErrorMessage))
         }
         .sheet(isPresented: $model.showAlbumPicker) {
             AlbumPickerView()
@@ -178,7 +242,7 @@ private extension ContentView {
                 .padding(.leading, 74)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            Text("ImmiBridge")
+            Text(LocalizedStringKey((selectedPage ?? .overview).title))
                 .font(.system(.headline, design: .rounded).bold())
                 .foregroundStyle(DesignSystem.Colors.textPrimary.opacity(0.9))
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
@@ -191,7 +255,6 @@ private extension ContentView {
                 .overlay(DesignSystem.Colors.separator.opacity(0.7))
         }
         .frame(height: 44)
-        .ignoresSafeArea(edges: .top)
     }
 
     var sourcesCard: some View {
@@ -267,12 +330,12 @@ private extension ContentView {
                 title: "macOS Photos Library",
                 trailing: AnyView(
                     HStack(spacing: 10) {
-                        if model.photosConnectionText == "Permission Needed" {
+                        if model.photosConnectionText == "需要授权读取" {
                             Button("Grant Access") {
                                 model.requestPhotosAccess()
                             }
                             .disabled(model.isRunning)
-                        } else if model.photosConnectionText == "No Access" {
+                        } else if model.photosConnectionText == "未获照片权限" {
                             Button("Open Settings") {
                                 model.openPhotosPrivacySettings()
                             }
@@ -590,7 +653,7 @@ private extension ContentView {
                 Text("Path")
                     .foregroundStyle(DesignSystem.Colors.textSecondary)
                 HStack(spacing: 12) {
-                    Text(model.destinationPath.isEmpty ? "Not set" : model.destinationPath)
+                    Text(UIStrings.display(model.destinationPath.isEmpty ? "Not set" : model.destinationPath))
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .foregroundStyle(DesignSystem.Colors.textPrimary.opacity(0.92))
@@ -609,15 +672,15 @@ private extension ContentView {
                         .foregroundStyle(DesignSystem.Colors.textSecondary)
                     Picker("", selection: $model.folderOrganization) {
                         ForEach(PhotoBackupViewModel.FolderOrganizationUI.allCases) { opt in
-                            Text(opt.displayName).tag(opt)
+                            Text(UIStrings.display(opt.displayName)).tag(opt)
                         }
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
                     .disabled(model.isRunning)
-                    Text(model.folderOrganization == .byAlbum
+                    Text(UIStrings.display(model.folderOrganization == .byAlbum
                          ? "Files are placed in subfolders named after each Photos album. Photos in multiple albums are copied into each. Photos in no album go to _Unsorted/."
-                         : "Files are placed in YYYY/MM/DD subfolders by capture date.")
+                         : "Files are placed in YYYY/MM/DD subfolders by capture date."))
                         .font(.caption)
                         .foregroundStyle(DesignSystem.Colors.textSecondary.opacity(0.85))
                         .fixedSize(horizontal: false, vertical: true)
@@ -677,10 +740,6 @@ private extension ContentView {
                     .overlay(DesignSystem.Colors.separator.opacity(0.6))
 
                 Toggle("Sync Photos albums to Immich albums", isOn: $model.immichSyncAlbums)
-                    .toggleStyle(.switch)
-                    .disabled(model.isRunning)
-
-                Toggle("Replace assets in Immich when edited/changed", isOn: $model.immichUpdateChangedAssets)
                     .toggleStyle(.switch)
                     .disabled(model.isRunning)
 
@@ -749,105 +808,51 @@ private extension ContentView {
     }
 
     var runBackupNowButton: some View {
-        VStack(spacing: 12) {
-            // Session info banner when resumable session exists
-            if model.hasResumableSession && !model.isRunning {
-                HStack(spacing: 8) {
-                    Image(systemName: "clock.arrow.circlepath")
-                        .foregroundStyle(DesignSystem.Colors.accentPrimary)
-                    Text(model.resumableSessionInfo)
-                        .font(.system(.subheadline, design: .rounded))
-                        .foregroundStyle(DesignSystem.Colors.textSecondary)
+        Button {
+            model.deletionSync.issueControl(ImmiBridgeControlRequest(command:.check), model:model)
+        } label: {
+            Text("立即继续关联（保留进度）")
+        }
+        .buttonStyle(PrimaryButtonStyle(isDestructive: false, height: 56))
+        .disabled(model.deletionSync.busy || model.isRunning || !model.photosIsConnected || !model.immichIsConnected || !model.deletionSync.safetyReady || model.deletionSync.state.effectiveServiceMode != .running || model.deletionSync.state.catalog == nil)
+    }
+
+    var connectionStatusCard: some View {
+        GroupBox("连接与图库") {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("新增照片、视频由 Immich 官方客户端上传；Mac 上传为独立功能，默认关闭。")
+                TextField("Immich 服务器地址", text: $model.immichServerURL).textFieldStyle(.roundedBorder).disabled(model.isRunning || model.deletionSync.busy || model.immichIsSigningIn)
+                if TestEnvironmentBoundary.productionAccess {
+                    Picker("登录方式",selection:$model.immichSignInMethod) {
+                        ForEach(PhotoBackupViewModel.SignInMethod.allCases) {method in Text(UIStrings.display(method.label)).tag(method)}
+                    }.pickerStyle(.segmented).disabled(model.immichIsSigningIn)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(DesignSystem.Colors.accentPrimary.opacity(0.15))
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }
-
-            // Button state machine
-            HStack(spacing: 12) {
-                if model.isRunning {
-                    if model.isPaused {
-                        // Paused mid-session: Resume + Stop
-                        Button {
-                            model.resume()
-                        } label: {
-                            Text("Resume")
-                        }
-                        .buttonStyle(PrimaryButtonStyle(isDestructive: false, height: 56))
-
-                        Button {
-                            model.cancel()
-                        } label: {
-                            Text("Stop")
-                        }
-                        .buttonStyle(SecondaryButtonStyle(isDestructive: true, height: 56))
-                    } else {
-                        // Running: Stop (resumable)
-                        Button {
-                            model.cancel()
-                        } label: {
-                            Text("Stop")
-                        }
-                        .buttonStyle(SecondaryButtonStyle(isDestructive: true, height: 56))
-                        .help("Stops after the current item and saves state so you can resume later.")
+                if TestEnvironmentBoundary.productionAccess && model.immichSignInMethod == .account {
+                    TextField("Immich 账户邮箱",text:$model.immichLoginEmail).textFieldStyle(.roundedBorder).disabled(model.immichIsSigningIn)
+                    SecureField("Immich 账户密码",text:$model.immichLoginPassword).textFieldStyle(.roundedBorder).disabled(model.immichIsSigningIn)
+                    HStack {
+                        Button(UIStrings.display(model.immichIsSigningIn ? "正在登录…":"登录 Immich")) {model.signInToImmich()}
+                            .disabled(model.immichIsSigningIn || model.immichServerURL.isEmpty || model.immichLoginEmail.isEmpty || model.immichLoginPassword.isEmpty)
+                        if model.immichIsConnected {Button("清除本机登录") {model.clearImmichLogin()}}
                     }
-                } else if model.hasResumableSession {
-                    // Not running but has saved session: Resume + Start Fresh + Sync Metadata
-                    Button {
-                        model.resume()
-                    } label: {
-                        Text("Resume Backup")
-                    }
-                    .buttonStyle(PrimaryButtonStyle(isDestructive: false, height: 56))
-
-                    Button {
-                        model.clearSessionState()
-                        model.start()
-                    } label: {
-                        Text("Start Fresh")
-                    }
-                    .buttonStyle(SecondaryButtonStyle(isDestructive: false, height: 56))
-                    .disabled(!model.canStart)
-
-                    Button {
-                        model.startMetadataSync()
-                    } label: {
-                        Text("Sync Metadata")
-                    }
-                    .buttonStyle(SecondaryButtonStyle(isDestructive: false, height: 56))
-                    .disabled(!model.canStart || model.destinationMode == .folder)
-                    .help("Sync location, favorites, and other metadata for photos already in Immich (no upload).")
+                    Text("使用 Immich 邮箱和密码；密码不保存，只在 Keychain 保存登录会话。网页登录状态与 App 独立。仅 OAuth 登录的账号可切换到 API Key。")
+                        .font(.caption).foregroundStyle(.secondary)
                 } else {
-                    // Normal start state
-                    Button {
-                        model.startMetadataSync()
-                    } label: {
-                        Text("Sync Metadata")
-                    }
-                    .buttonStyle(SecondaryButtonStyle(isDestructive: false, height: 56))
-                    .disabled(!model.canStart || model.destinationMode == .folder)
-                    .help("Sync location, favorites, and other metadata for photos already in Immich (no upload).")
-
-                    Button {
-                        model.startDryRun()
-                    } label: {
-                        Text("Dry Run")
-                    }
-                    .buttonStyle(SecondaryButtonStyle(isDestructive: false, height: 56))
-                    .disabled(!model.canStart)
-                    .help("Plan-only: checks Immich for existing device asset IDs; does not export or upload.")
-
-                    Button {
-                        model.start()
-                    } label: {
-                        Text("Run Backup Now")
-                    }
-                    .buttonStyle(PrimaryButtonStyle(isDestructive: false, height: 56))
-                    .disabled(!model.canStart)
+                    SecureField("Immich API Key（不是账户密码）", text: $model.immichApiKey).textFieldStyle(.roundedBorder).disabled(model.isRunning || model.deletionSync.busy)
                 }
-            }
+                HStack {
+                    Button("检查连接") { model.testImmich() }
+                        .help("验证 App 中的会话或 API Key，不使用浏览器的登录状态。")
+                        .disabled(!model.canCheckImmichCredential || model.immichServerURL.isEmpty || model.immichApiKey.isEmpty || model.immichIsSigningIn)
+                    Text(UIStrings.display(model.immichTestStatus)).font(.caption)
+                    Button("打开 Immich 网页") { model.deletionSync.issueControl(ImmiBridgeControlRequest(command:.openWeb), model:model) }
+                        .help("只打开网页；浏览器是否已登录，与 App 是否认证成功无关。")
+                    Spacer()
+                    Button(UIStrings.display(model.photosIsConnected ? "刷新照片权限状态":(model.photosConnectionText == "未获照片权限" || model.photosConnectionText.contains("部分访问") ? "打开照片权限设置":"授权读取照片库"))) { model.requestPhotosAccess() }
+                        .help("由你在 macOS 权限弹窗中授权；当前版本读取照片用于关联，不修改 Photos 内容。")
+                }
+                Text("Photos: " + UIStrings.display(model.photosConnectionText)).font(.caption)
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
         }
     }
 
@@ -865,11 +870,11 @@ private extension ContentView {
                         // Paused indicator
                         Image(systemName: "pause.circle.fill")
                             .foregroundStyle(Color.orange)
-                        Text(total > 0 ? String(format: "Backup Paused %.1f%% (%d/%d items)", percent * 100, current, total) : "Backup Paused")
+                        Text(UIStrings.display(total > 0 ? String(format: "Backup Paused %.1f%% (%d/%d items)", percent * 100, current, total) : "Backup Paused"))
                             .font(.system(.headline, design: .rounded).bold())
                             .foregroundStyle(Color.orange)
                     } else {
-                        Text(model.isRunning && total > 0 ? String(format: "Backup Running %.1f%% (%d/%d items)", percent * 100, current, total) : "PhotoBackupUtility")
+                        Text(UIStrings.display(model.isRunning && total > 0 ? String(format: "Backup Running %.1f%% (%d/%d items)", percent * 100, current, total) : "PhotoBackupUtility"))
                             .font(.system(.headline, design: .rounded).bold())
                             .foregroundStyle(DesignSystem.Colors.textPrimary.opacity(0.92))
                     }
@@ -881,7 +886,7 @@ private extension ContentView {
 
                 if immichHasExistProgress {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(String(format: "Syncing with Immich %.1f%% (%d/%d)", immichPercent * 100, model.immichExistChecked, model.immichExistTotal))
+                        Text(UIStrings.display(String(format: "Syncing with Immich %.1f%% (%d/%d)", immichPercent * 100, model.immichExistChecked, model.immichExistTotal)))
                             .font(.system(.caption, design: .rounded))
                             .foregroundStyle(DesignSystem.Colors.textSecondary)
                             .lineLimit(1)
@@ -920,7 +925,7 @@ private extension ContentView {
                     }
                 }
 
-                Text(model.isRunning ? model.statusText : "Idle")
+                Text(UIStrings.display(model.isRunning ? model.statusText : "Idle"))
                     .font(.system(.subheadline, design: .rounded))
                     .foregroundStyle(DesignSystem.Colors.textSecondary)
                     .lineLimit(1)
@@ -1020,7 +1025,7 @@ private extension ContentView {
     func scheduleImmichAutoTest() {
         immichAutoTestTask?.cancel()
         guard !model.isRunning else { return }
-        guard !model.immichServerURL.isEmpty, !model.immichApiKey.isEmpty else { return }
+        guard model.canCheckImmichCredential, !model.immichServerURL.isEmpty, !model.immichApiKey.isEmpty else { return }
 
         immichAutoTestTask = Task {
             try? await Task.sleep(nanoseconds: 700_000_000)
@@ -1095,7 +1100,7 @@ private struct ErrorsSheetView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
             } else {
                 List(model.errorLines) { line in
-                    Text(line.text)
+                    Text(UIStrings.display(line.text))
                         .font(.system(.caption, design: .monospaced))
                         .textSelection(.enabled)
                 }

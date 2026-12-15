@@ -4,8 +4,8 @@ enum DesignSystem {
     enum Colors {
         static let windowBackground = Color(red: 0.12, green: 0.12, blue: 0.14)
         static let cardBackground = Color(red: 0.18, green: 0.18, blue: 0.20)
-        static let accentPrimary = Color.blue
-        static let accentSecondary = Color.cyan
+        static let accentPrimary = Color(red:0.12,green:0.72,blue:0.68)
+        static let accentSecondary = Color(red:0.25,green:0.48,blue:0.82)
         static let success = Color.green
         static let textPrimary = Color.white
         static let textSecondary = Color.gray
@@ -33,7 +33,7 @@ struct DashboardBackground: View {
 
             RadialGradient(
                 colors: [
-                    DesignSystem.Colors.accentPrimary.opacity(0.35),
+                    DesignSystem.Colors.accentPrimary.opacity(0.10),
                     Color.clear
                 ],
                 center: .topLeading,
@@ -44,7 +44,7 @@ struct DashboardBackground: View {
 
             RadialGradient(
                 colors: [
-                    DesignSystem.Colors.accentSecondary.opacity(0.28),
+                    DesignSystem.Colors.accentSecondary.opacity(0.06),
                     Color.clear
                 ],
                 center: .topTrailing,

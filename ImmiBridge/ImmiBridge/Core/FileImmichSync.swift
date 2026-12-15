@@ -79,6 +79,10 @@ public final class FileImmichSyncer {
     ) -> FileImmichSyncResult {
         let fm = FileManager.default
         let immich = options.immich
+        guard !TestEnvironmentBoundary.productionReadOnly && immich.allowUploads else {
+            progress(.message("ERROR: " + DeletionSafetyError.uploadsDisabled.localizedDescription))
+            return FileImmichSyncResult(scannedFiles: 0, uploadedFiles: 0, skippedExisting: 0, replacedFiles: 0, errorCount: 1)
+        }
 
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = options.requestTimeoutSeconds
@@ -89,7 +93,8 @@ public final class FileImmichSyncer {
             serverURL: immich.serverURL,
             apiKey: immich.apiKey,
             session: session,
-            logger: { progress(.message($0)) }
+            logger: { progress(.message($0)) },
+            allowUploads: immich.allowUploads
         )
 
         var files: [(root: URL, url: URL, relPath: String, createdAt: Date, modifiedAt: Date)] = []

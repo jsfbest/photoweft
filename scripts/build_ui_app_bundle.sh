@@ -8,7 +8,7 @@ PROJECT_DIR="$ROOT_DIR/ImmiBridge"
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
 DESTINATION="${DESTINATION:-generic/platform=macOS}"
 DERIVED_DATA_PATH="${DERIVED_DATA_PATH:-$ROOT_DIR/.xcodebuild}"
-OUTPUT_APP_DIR="${OUTPUT_APP_DIR:-$ROOT_DIR/build/ImmiBridge.app}"
+OUTPUT_APP_DIR="${OUTPUT_APP_DIR:-$ROOT_DIR/build/PhotoWeft.app}"
 # Optional: specify architectures (e.g., "arm64 x86_64" for universal binary)
 ARCHS="${ARCHS:-}"
 
@@ -43,7 +43,7 @@ xcodebuild "${XCODE_ARGS[@]}" build
 # Copy the built app to the build directory
 rm -rf "$APP_DIR"
 mkdir -p "$(dirname "$APP_DIR")"
-cp -R "$DERIVED_DATA_PATH/Build/Products/Release/ImmiBridge.app" "$APP_DIR"
+cp -R "$DERIVED_DATA_PATH/Build/Products/Release/PhotoWeft.app" "$APP_DIR"
 
 # Re-sign if a custom identity is provided (for notarization)
 if [[ "$CODESIGN_IDENTITY" != "-" ]]; then

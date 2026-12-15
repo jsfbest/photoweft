@@ -16,16 +16,16 @@ services:
       REDIS_HOSTNAME: redis
       IMMICH_MACHINE_LEARNING_ENABLED: "false"
     ports:
-      - '${IMMICH_PORT}:2283'
+      - '127.0.0.1:${IMMICH_PORT}:2283'
     depends_on:
       - redis
       - database
-    restart: unless-stopped
+    restart: "no"
   redis:
     image: docker.io/valkey/valkey:9
     healthcheck:
       test: redis-cli ping || exit 1
-    restart: unless-stopped
+    restart: "no"
   database:
     image: ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0
     environment:
@@ -36,7 +36,7 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
     shm_size: 128mb
-    restart: unless-stopped
+    restart: "no"
 volumes:
   pgdata:
   upload:

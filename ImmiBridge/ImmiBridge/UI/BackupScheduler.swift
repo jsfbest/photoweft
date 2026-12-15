@@ -1,6 +1,9 @@
 import Foundation
 import Combine
 import SwiftUI
+#if SWIFT_PACKAGE
+import SchedulerTestSupport
+#endif
 
 @MainActor
 final class BackupScheduler: ObservableObject {
@@ -154,13 +157,14 @@ final class BackupScheduler: ObservableObject {
 
     private var timer: Timer?
     private var cancellables = Set<AnyCancellable>()
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
     private weak var viewModel: PhotoBackupViewModel?
     private var isLoadingSettings = false
 
     // MARK: - Initialization
 
-    init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         loadSettings()
         observeWakeNotification()
     }
@@ -168,7 +172,14 @@ final class BackupScheduler: ObservableObject {
     // MARK: - Public Methods
 
     func bind(to viewModel: PhotoBackupViewModel) {
+        guard self.viewModel !== viewModel else { return }
         self.viewModel = viewModel
+        viewModel.deletionSync.objectWillChange.sink { [weak self] _ in
+            Task { @MainActor [weak self] in self?.reschedule() }
+        }.store(in: &cancellables)
+        viewModel.$macUploadEnabled.dropFirst().sink { [weak self] _ in
+            Task { @MainActor [weak self] in self?.reschedule() }
+        }.store(in: &cancellables)
 
         // Observe backup completion to reschedule and update lastBackupDate
         viewModel.$isRunning
@@ -283,7 +294,7 @@ final class BackupScheduler: ObservableObject {
         timer?.invalidate()
         timer = nil
 
-        guard scheduleType != .disabled else {
+        guard scheduleType != .disabled, viewModel?.canRunScheduledUpload != false else {
             nextBackupDate = nil
             return
         }
@@ -364,11 +375,17 @@ final class BackupScheduler: ObservableObject {
 
     private func triggerScheduledBackup() {
         guard let viewModel = viewModel else { return }
+        guard viewModel.canRunScheduledUpload else { timer?.invalidate(); nextBackupDate = nil; return }
 
         // Don't trigger if already running
-        if viewModel.isRunning {
-            // Reschedule for later
-            reschedule()
+        if viewModel.isRunning || viewModel.deletionSync.busy {
+            // The previous due date is still in the past. Recomputing it recursively would
+            // immediately trigger again until the stack overflows. Retry once in the future.
+            timer?.invalidate()
+            nextBackupDate = Date().addingTimeInterval(60)
+            timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: false) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.triggerScheduledBackup() }
+            }
             return
         }
 

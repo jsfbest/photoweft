@@ -353,6 +353,8 @@ public struct ImmichUploadOptions: Sendable {
     public var serverURL: URL
     public var apiKey: String
     public var deviceId: String
+    public var allowUploads: Bool = false
+    public var suppressedSourceIDs: Set<String> = []
     public var checksumPrecheck: Bool
     public var skipHash: Bool
     public var uploadConcurrency: Int
@@ -922,6 +924,7 @@ public final class PhotoBackupExporter {
     }
 
     public func requestPhotosAuthorization() -> PHAuthorizationStatus {
+        guard TestEnvironmentBoundary.photosReadsAllowed() else { return .denied }
         let current = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         if current == .authorized || current == .limited {
             return current
@@ -942,12 +945,16 @@ public final class PhotoBackupExporter {
         progress: @escaping @Sendable (PhotoBackupProgress) -> Void,
         runState: @escaping @Sendable () -> BackupRunState,
         sessionState: BackupSessionState? = nil,
-        timeoutProvider: (() -> TimeInterval)? = nil
+        timeoutProvider: (() -> TimeInterval)? = nil,
+        onResourcePersisted: (@Sendable (String, String, String, Bool, String) -> Void)? = nil
     ) throws -> PhotoBackupResult {
+        try TestEnvironmentBoundary.requireWritesAllowed()
         guard options.folderExport != nil || options.immichUpload != nil else {
             throw PhotoBackupError.noOutputsSelected
         }
 
+        if let immich = options.immichUpload, !immich.allowUploads { throw DeletionSafetyError.uploadsDisabled }
+        try TestEnvironmentBoundary.requirePhotosAccount()
         let auth = requestPhotosAuthorization()
         guard auth == .authorized || auth == .limited else {
             throw PhotoBackupError.photosPermissionNotGranted(status: auth)
@@ -979,7 +986,7 @@ public final class PhotoBackupExporter {
         let assetMappingStore: AssetMappingStore?
         if let immichUpload = options.immichUpload, immichUpload.syncMetadata || immichUpload.metadataSyncOnly {
             let mappingURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-                .appendingPathComponent("ImmiBridge", isDirectory: true)
+                .appendingPathComponent("ImmiBridgeSafety", isDirectory: true)
                 .appendingPathComponent("asset-mappings.sqlite", isDirectory: false)
             assetMappingStore = try? AssetMappingStore(sqliteURL: mappingURL)
         } else {
@@ -1028,7 +1035,8 @@ public final class PhotoBackupExporter {
                 apiKey: immichUpload.apiKey,
                 session: session,
                 cancellationRegistry: registry,
-                logger: { progressWrapped(.message($0)) }
+                logger: { progressWrapped(.message($0)) },
+                allowUploads: immichUpload.allowUploads
             )
             immichClient = client
             immichPipeline = ImmichUploadPipeline(
@@ -1037,7 +1045,8 @@ public final class PhotoBackupExporter {
                 progress: progressWrapped,
                 shouldCancel: shouldCancel,
                 failedUploadsDir: options.failedUploadsDir,
-                onAssetPersisted: onAssetPersisted
+                onAssetPersisted: onAssetPersisted,
+                onResourcePersisted: onResourcePersisted
             )
         } else {
             immichClient = nil
@@ -1061,6 +1070,9 @@ public final class PhotoBackupExporter {
         fetchOptions.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: ascending)]
 
         progress(.scanning)
+        let mirrorScanToken:NSObject?
+        if #available(macOS 13,*), options.backupMode == .mirror {mirrorScanToken = PHPhotoLibrary.shared().currentChangeToken}
+        else {mirrorScanToken = nil}
 
         func assetPassesFilters(_ asset: PHAsset) -> Bool {
             let created = asset.creationDate
@@ -2510,26 +2522,40 @@ public final class PhotoBackupExporter {
         }
 
         if options.backupMode == .mirror,
-           !wasPaused,
+           !wasPaused, runState() == .running, errors == 0, immichUploadErrorCounter.value == 0,
+           PHPhotoLibrary.authorizationStatus(for:.readWrite) == .authorized,
+           options.limit == nil, options.since == nil, options.until == nil,
+           options.onlyAssetLocalIdentifiers == nil, options.albumScope == .allPhotos,
+           options.media == .all,
            let manifest,
            let dest = options.folderExport?.destination,
            !options.dryRun
         {
-            let keys = manifest.keysNotSeen(runId: runId).filter { $0.hasPrefix("photo:") }
+            let stable:Bool
+            if #available(macOS 13,*), let mirrorScanToken {
+                stable = PHPhotoLibrary.shared().unavailabilityReason == nil && mirrorScanToken.isEqual(PHPhotoLibrary.shared().currentChangeToken)
+            } else {stable = false}
+            if stable {
+            do {
+            let scope = "photos|\(options.libraryScope.rawValue)|\(options.mode.rawValue)|\(options.folderOrganization.rawValue)|\(options.includeHiddenPhotos)|\(options.includeAdjustmentData)"
+            let keys = try manifest.mirrorCleanupKeys(scope:scope,runId:runId,prefix:"photo:")
             for key in keys {
-                if shouldCancel() { break }
+                if shouldStop() { break }
                 guard let entry = manifest.get(key: key), entry.deletedAt == nil else { continue }
                 let url = dest.appendingPathComponent(entry.relPath, isDirectory: false)
                 if FileManager.default.fileExists(atPath: url.path) {
                     do {
-                        try FileManager.default.removeItem(at: url)
+                        try quarantineMirrorFile(destination:dest,relativePath:entry.relPath)
                         try manifest.markDeleted(key: key)
                     } catch {
                         progressWrapped(.message("ERROR Mirror: failed to delete \(entry.relPath): \(error)"))
+                        errors += 1;break
                     }
                 } else {
-                    _ = try? manifest.markDeleted(key: key)
+                    try manifest.markDeleted(key:key)
                 }
+            }
+            } catch {errors += 1;progressWrapped(.message("ERROR Mirror: cleanup stopped: \(error)"))}
             }
         }
 
@@ -3243,6 +3269,7 @@ struct ImmichUploadResult: Sendable {
 final class ImmichClient {
     private let apiBase: URL
     private let apiKey: String
+    private let allowUploads: Bool
     private let session: URLSession
     /// Optional registry that lets the user's Stop click interrupt in-flight
     /// uploads/JSON requests. Tasks are registered before await and removed
@@ -3299,7 +3326,8 @@ final class ImmichClient {
         apiKey: String,
         session: URLSession = .shared,
         cancellationRegistry: InFlightCancellationRegistry? = nil,
-        logger: (@Sendable (String) -> Void)? = nil
+        logger: (@Sendable (String) -> Void)? = nil,
+        allowUploads: Bool = false
     ) {
         if serverURL.lastPathComponent == "api" {
             self.apiBase = serverURL
@@ -3307,6 +3335,7 @@ final class ImmichClient {
             self.apiBase = serverURL.appendingPathComponent("api", isDirectory: false)
         }
         self.apiKey = apiKey
+        self.allowUploads = allowUploads
         self.session = session
         self.cancellationRegistry = cancellationRegistry
         self.logger = logger
@@ -3453,8 +3482,9 @@ final class ImmichClient {
     }
 
     func deleteAssets(assetIds: [String]) async throws {
-        let body = try JSONSerialization.data(withJSONObject: ["ids": assetIds], options: [])
-        _ = try await requestRaw(method: "DELETE", path: "assets", body: body)
+        // Upload replacement is not an approved deletion plan. All remote trash operations
+        // must go through ForwardSyncService and DeletionSafetyController instead.
+        throw DeletionSafetyError.approvalRequired
     }
 
     // MARK: - Metadata Update
@@ -3614,6 +3644,8 @@ final class ImmichClient {
         livePhotoVideoId: String?,
         metadata: [[String: Any]]
     ) async throws -> ImmichUploadResult {
+        guard allowUploads else { throw DeletionSafetyError.uploadsDisabled }
+        try TestEnvironmentBoundary.requireEndpoint(apiBase, session: session)
         var fields: [(String, String)] = []
         // Always sent, no version branch: v2.5.6's AssetMediaBase declares both @IsNotEmpty()
         // and non-optional (omitting them is a 400 on every upload), while v3 removed them from
@@ -3646,7 +3678,7 @@ final class ImmichClient {
         var req = URLRequest(url: apiBase.appendingPathComponent("assets", isDirectory: false))
         req.httpMethod = "POST"
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+        try ImmichAuthentication.apply(apiKey,to:&req)
         if let sha1Hex {
             req.setValue(sha1Hex, forHTTPHeaderField: "x-immich-checksum")
         }
@@ -3668,9 +3700,10 @@ final class ImmichClient {
     }
 
     private func requestRaw(method: String, path: String, body: Data?) async throws -> Data {
+        try TestEnvironmentBoundary.requireRequest(method,path:path,base:apiBase,session:session)
         var req = URLRequest(url: apiBase.appendingPathComponent(path, isDirectory: false))
         req.httpMethod = method
-        req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+        try ImmichAuthentication.apply(apiKey,to:&req)
         if let body {
             req.httpBody = body
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -3685,7 +3718,7 @@ final class ImmichClient {
     /// Falls back to `session.data(for:)` when no registry is wired.
     private func performData(request: URLRequest) async throws -> (Data, URLResponse) {
         guard let registry = cancellationRegistry else {
-            return try await session.data(for: request)
+            return try await session.data(for: request, delegate: ForwardNoRedirectDelegate())
         }
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Data, URLResponse), Error>) in
             // We have to declare `task` first so the completion handler can
@@ -3703,6 +3736,7 @@ final class ImmichClient {
                 }
                 continuation.resume(returning: (data, response))
             }
+            task.delegate = ForwardNoRedirectDelegate()
             taskRef = task
             registry.registerURLSessionTask(task)
             task.resume()
@@ -3712,7 +3746,7 @@ final class ImmichClient {
     /// URLSession upload wrapper, mirror of `performData` for multipart file uploads.
     private func performUpload(request: URLRequest, fromFile fileURL: URL) async throws -> (Data, URLResponse) {
         guard let registry = cancellationRegistry else {
-            return try await session.upload(for: request, fromFile: fileURL)
+            return try await session.upload(for: request, fromFile: fileURL, delegate: ForwardNoRedirectDelegate())
         }
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Data, URLResponse), Error>) in
             var taskRef: URLSessionUploadTask?
@@ -3728,6 +3762,7 @@ final class ImmichClient {
                 }
                 continuation.resume(returning: (data, response))
             }
+            task.delegate = ForwardNoRedirectDelegate()
             taskRef = task
             registry.registerURLSessionTask(task)
             task.resume()
@@ -3782,6 +3817,7 @@ private final class ImmichUploadPipeline {
     /// freshly uploaded or answered as a checksum duplicate. Unlike `onImmichAssetId` (album
     /// collection only, and nil unless the asset is in an album) this fires unconditionally.
     private let onAssetPersisted: (@Sendable (String, String) -> Void)?
+    private let onResourcePersisted: (@Sendable (String, String, String, Bool, String) -> Void)?
 
     private let stateQueue = DispatchQueue(label: "immich-pipeline-state")
     private let hashQueue = DispatchQueue(label: "immich-pipeline-hash", qos: .userInitiated, attributes: .concurrent)
@@ -3822,13 +3858,15 @@ private final class ImmichUploadPipeline {
         progress: @escaping @Sendable (PhotoBackupProgress) -> Void,
         shouldCancel: @escaping @Sendable () -> Bool,
         failedUploadsDir: URL?,
-        onAssetPersisted: (@Sendable (String, String) -> Void)? = nil
+        onAssetPersisted: (@Sendable (String, String) -> Void)? = nil,
+        onResourcePersisted: (@Sendable (String, String, String, Bool, String) -> Void)? = nil
     ) {
         self.immich = immich
         self.client = client
         self.progress = progress
         self.shouldCancel = shouldCancel
         self.failedUploadsDir = failedUploadsDir
+        self.onResourcePersisted = onResourcePersisted
         self.onAssetPersisted = onAssetPersisted
         self.inFlightLimiter = DispatchSemaphore(value: immich.maxInFlight)
         self.hashLimiter = DispatchSemaphore(value: immich.hashConcurrency)
@@ -3976,7 +4014,16 @@ private final class ImmichUploadPipeline {
         // bulk-upload-check works on both majors, so force it on when we are not on v2. We already
         // hash every file on this path, so this costs one batched round-trip, not extra CPU.
         // v2 keeps its exact previous routing.
-        let useChecksumPrecheck = immich.checksumPrecheck || !serverIsLegacyV2()
+        let resourceSuffixes = [":pairedVideo", ":video", ":edited", ":adjustments"]
+        let blocked = immich.suppressedSourceIDs.contains(deviceAssetId) || resourceSuffixes.contains { suffix in
+            deviceAssetId.hasSuffix(suffix) && immich.suppressedSourceIDs.contains(String(deviceAssetId.dropLast(suffix.count)))
+        }
+        if blocked {
+            progress(.message("Immich: upload suppressed by deletion/conflict state (\(deviceAssetId))"))
+            if let deleteAfterUpload { try FileManager.default.removeItem(at: deleteAfterUpload) }
+            return nil
+        }
+        let useChecksumPrecheck = immich.checksumPrecheck || !serverIsLegacyV2() || onResourcePersisted != nil
         let shouldUseFastExistSkip = !(immich.syncAlbums || immich.updateChangedAssets) && !useChecksumPrecheck
         if shouldUseFastExistSkip, shouldSkipBecauseExists(deviceAssetId: deviceAssetId) {
             progress(.message("Immich: exists, skipping upload (\(deviceAssetId))"))
@@ -4242,7 +4289,7 @@ private final class ImmichUploadPipeline {
                         if let deleteAfterUpload = work.deleteAfterUpload {
                             try? FileManager.default.removeItem(at: deleteAfterUpload)
                         }
-                        self.finish(work: work, result: .success(r.assetId))
+                        self.finish(work: work, result: .success(r.assetId), checksum: sha1)
                     } else {
                         // ponytail: v2-only in practice. v3 has no /assets/exist, so
                         // `existingDeviceAssetIds` is always empty there and update-changed never
@@ -4335,7 +4382,7 @@ private final class ImmichUploadPipeline {
                 if let deleteAfterUpload = work.deleteAfterUpload {
                     try? FileManager.default.removeItem(at: deleteAfterUpload)
                 }
-                self.finish(work: work, result: .success(result.id))
+                self.finish(work: work, result: .success(result.id), checksum: sha1Hex, created: result.status == "created")
             } catch {
                 self.archiveFailedUpload(work: work, error: error)
                 self.finish(work: work, result: .failure(error))
@@ -4395,11 +4442,12 @@ private final class ImmichUploadPipeline {
         }
     }
 
-    private func finish(work: WorkItem, result: Result<String?, Error>) {
+    private func finish(work: WorkItem, result: Result<String?, Error>, checksum: String? = nil, created: Bool = false) {
         if case .success(let id) = result {
             work.onImmichAssetId?(id)
             if let id {
                 onAssetPersisted?(work.deviceAssetId, id)
+                if let checksum { onResourcePersisted?(work.deviceAssetId, id, checksum, created, work.filename) }
             }
         }
         work.completion(result)

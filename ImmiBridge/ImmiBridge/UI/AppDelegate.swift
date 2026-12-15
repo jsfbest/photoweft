@@ -1,14 +1,22 @@
 import AppKit
+import Combine
+#if !IMMIBRIDGE_READ_ONLY && !IMMIBRIDGE_FORMAL
 import Sparkle
+#endif
 import SwiftUI
 import UserNotifications
 
 @MainActor
 class AppDelegate: NSObject, NSApplicationDelegate {
-    let model = PhotoBackupViewModel()
-    let scheduler = BackupScheduler()
-    private let updaterController = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+    let model: PhotoBackupViewModel
+    let scheduler: BackupScheduler
+    private let instanceLease: ImmiBridgeInstanceLease
+    #if !IMMIBRIDGE_READ_ONLY && !IMMIBRIDGE_FORMAL
+    private let updaterController = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: nil, userDriverDelegate: nil)
+    #endif
 
+    private var controlServer: ImmiBridgeLocalServer?
+    private var statusSubscriptions = Set<AnyCancellable>()
     private var statusItem: NSStatusItem?
     private let statusMenu = NSMenu()
 
@@ -16,6 +24,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// SwiftUI releases WindowGroup windows on close by default, which is why reopening
     /// used to fall through to building a brand new window.
     private var mainWindow: NSWindow?
+
+    override init() {
+        let directory = FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("ImmiBridgeSafety",isDirectory:true)
+        do { instanceLease = try ImmiBridgeInstanceLease(directory:directory) }
+        catch {
+            // No model, Keychain or state writer is constructed on a duplicate launch.
+            if let bundle = Bundle.main.bundleIdentifier {
+                NSRunningApplication.runningApplications(withBundleIdentifier:bundle).first(where:{$0.processIdentifier != getpid()})?.activate(options:.activateAllWindows)
+            }
+            FileHandle.standardError.write(Data("已有实例运行或状态目录不安全；未打开同步状态写入器。\n".utf8))
+            exit(0)
+        }
+        model = PhotoBackupViewModel();scheduler = BackupScheduler()
+        super.init()
+    }
 
     /// Menu-bar agent mode: keep running with no Dock icon.
     ///
@@ -64,9 +87,35 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil
         )
 
+        NotificationCenter.default.addObserver(self,selector:#selector(languageChanged),name:Notification.Name("PhotoWeftLanguageChanged"),object:nil)
         setupStatusItem()
+        startLocalControl()
+        Publishers.Merge3(model.objectWillChange, model.deletionSync.objectWillChange, scheduler.objectWillChange)
+            .throttle(for: .milliseconds(500), scheduler: RunLoop.main, latest: true)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in self?.rebuildStatusMenu() }
+            }
+            .store(in: &statusSubscriptions)
         applyActivationPolicy(forMainWindowVisible: hasVisibleMainWindow())
     }
+
+    private func startLocalControl() {
+        let root = FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("ImmiBridgeSafety",isDirectory:true)
+        let endpoint = root.appendingPathComponent("control-endpoint.json")
+        let socket = FileManager.default.temporaryDirectory.appendingPathComponent("ib-" + String(UUID().uuidString.prefix(8)) + ".sock")
+        let server = ImmiBridgeLocalServer(socketURL:socket,endpointFile:endpoint) { [weak self] request in
+            guard let self else { return ImmiBridgeControlResponse(requestID:request.id,ok:false,code:"stopping",message:"程序正在退出。") }
+            return await self.model.deletionSync.dispatchControl(request,model:self.model,endpoint:endpoint.path)
+        }
+        do {
+            try server.start(); controlServer = server
+            model.deletionSync.publishControlEndpoint(endpoint.path)
+        } catch {
+            model.deletionSync.recordActivity("CLI 控制入口启动失败，请检查是否已有实例运行。")
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) { controlServer?.stop() }
 
     /// Dock icon click when the Dock icon is showing.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -136,6 +185,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc private func languageChanged() {rebuildStatusMenu()}
+
     private func setupStatusItem() {
         statusMenu.delegate = self
 
@@ -153,85 +204,71 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let titleItem = NSMenuItem(title: statusTitle(), action: nil, keyEquivalent: "")
         titleItem.isEnabled = false
         statusMenu.addItem(titleItem)
+        let detail = NSMenuItem(title: UIStrings.display(runtimeSummary().detail), action: nil, keyEquivalent: "")
+        detail.isEnabled = false
+        statusMenu.addItem(detail)
+        if model.isRunning {
+            let progress = NSMenuItem(title: UIStrings.display("进度 \(Int(model.progressValue))/\(Int(model.progressTotal)) · 上传 \(model.uploadedCount) · 错误 \(model.errorCount)"), action: nil, keyEquivalent: "")
+            progress.isEnabled = false
+            statusMenu.addItem(progress)
+        }
+        if let last = model.lastSuccessfulUploadAt {
+            let completed = NSMenuItem(title: "最近上传任务成功：" + last.formatted(), action: nil, keyEquivalent: "")
+            completed.isEnabled = false
+            statusMenu.addItem(completed)
+        }
+        if TestEnvironmentBoundary.productionReadOnly {
+            let pause = NSMenuItem(title:UIStrings.display("暂停后台关联（保留进度）"),action:#selector(pauseMatching),keyEquivalent:"")
+            pause.isEnabled = model.deletionSync.state.effectiveServiceMode == .running;statusMenu.addItem(pause)
+        } else {statusMenu.addItem(NSMenuItem(title:UIStrings.display("立即停止删除"),action:#selector(stopDeletion),keyEquivalent:""))}
         statusMenu.addItem(NSMenuItem.separator())
 
         statusMenu.addItem(NSMenuItem(
-            title: "Open Main Window",
+            title: UIStrings.display("打开状态窗口"),
             action: #selector(openMainWindow),
             keyEquivalent: "o"
         ))
-        statusMenu.addItem(NSMenuItem(
-            title: "Check for Updates...",
-            action: #selector(checkForUpdates),
-            keyEquivalent: "u"
-        ))
+
 
         let dockItem = NSMenuItem(
-            title: "Hide Dock Icon",
+            title: UIStrings.display("隐藏 Dock 图标（保留菜单栏）"),
             action: #selector(toggleHideDockIcon),
             keyEquivalent: ""
         )
         dockItem.state = Self.hideDockIcon ? .on : .off
         statusMenu.addItem(dockItem)
 
-        if model.isRunning {
-            if model.isPaused {
-                statusMenu.addItem(NSMenuItem(
-                    title: "Resume Backup",
-                    action: #selector(resumeBackup),
-                    keyEquivalent: "r"
-                ))
-            } else {
-                statusMenu.addItem(NSMenuItem(
-                    title: "Pause Backup",
-                    action: #selector(pauseBackup),
-                    keyEquivalent: "p"
-                ))
-            }
-            statusMenu.addItem(NSMenuItem(
-                title: "Stop Backup",
-                action: #selector(stopBackup),
-                keyEquivalent: "."
-            ))
-        } else {
-            statusMenu.addItem(NSMenuItem(
-                title: "Run Backup Now",
-                action: #selector(runBackupNow),
-                keyEquivalent: "r"
-            ))
-        }
+        let checkItem = NSMenuItem(title: UIStrings.display("立即继续关联"), action: #selector(runBackupNow), keyEquivalent: "r")
+        checkItem.isEnabled = !model.deletionSync.busy && !model.isRunning && model.photosIsConnected && model.immichIsConnected && model.deletionSync.state.catalog != nil && model.deletionSync.state.effectiveServiceMode == .running
+        statusMenu.addItem(checkItem)
 
         statusMenu.addItem(NSMenuItem.separator())
-        statusMenu.addItem(NSMenuItem(title: "Quit", action: #selector(quitApp), keyEquivalent: "q"))
+        statusMenu.addItem(NSMenuItem(title: UIStrings.display("退出 PhotoWeft（结束后台任务）"), action: #selector(quitApp), keyEquivalent: "q"))
 
         statusItem?.button?.image = statusImage()
+        statusItem?.button?.title = " " + runtimeSummary().badge
+        statusItem?.button?.toolTip = statusTitle() + "\n" + UIStrings.display(runtimeSummary().detail)
     }
 
-    private func statusTitle() -> String {
-        if model.isRunning {
-            return model.isPaused ? "ImmiBridge — Paused" : "ImmiBridge — Backing Up…"
-        }
-        if model.errorCount > 0 {
-            return "ImmiBridge — Completed with Errors"
-        }
-        return scheduler.isEnabled ? "ImmiBridge — Scheduled" : "ImmiBridge — Ready"
+    private func runtimeSummary() -> SyncRuntimeStatus {
+        SyncRuntimeStatus(storageAvailable: model.deletionSync.safetyReady,
+          pauseReason: model.deletionSync.displayPauseReason,
+          uploadRunning: model.isRunning, uploadPaused: model.isPaused,
+          deletionRunning: model.deletionSync.busy, deletionActivity: model.deletionSync.activity,
+          errorCount: model.errorCount, conflictCount: model.deletionSync.state.catalog?.conflicts.count ?? 0,
+          uploadScheduled: scheduler.isEnabled && model.macUploadEnabled, deletionEnabled: model.deletionSync.state.enabled, matchingEnabled: model.deletionSync.state.catalog?.matching?.enabled == true, serviceMode: model.deletionSync.state.effectiveServiceMode, uncertainCount: model.deletionSync.state.operations.filter { $0.status == .requested || $0.status == .restoreRequested }.count, matchingOnly:TestEnvironmentBoundary.productionReadOnly, initialIndexPending:model.deletionSync.state.catalog?.matching?.initialBuildCompletedAt == nil,photoAccessAvailable:model.photosIsConnected)
     }
+
+    private func statusTitle() -> String { "PhotoWeft — " + UIStrings.display(runtimeSummary().title) }
 
     private func statusImage() -> NSImage? {
-        let symbolName: String = {
-            if model.isRunning {
-                return model.isPaused ? "pause.circle.fill" : "arrow.clockwise.circle.fill"
-            }
-            if model.errorCount > 0 {
-                return "exclamationmark.circle.fill"
-            }
-            return scheduler.isEnabled ? "clock.circle" : "arrow.clockwise.circle"
-        }()
-
-        let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "ImmiBridge")
+        let summary = runtimeSummary()
+        let image = NSImage(systemSymbolName: summary.symbol, accessibilityDescription: summary.title)
         image?.isTemplate = true
         return image
     }
+
+    @objc private func stopDeletion() { model.deletionSync.stop(reason:"用户点击状态菜单立即停止删除") }
 
     @objc func openMainWindow() {
         NSApp.setActivationPolicy(.regular)
@@ -256,7 +293,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = "ImmiBridge"
+        window.title = "PhotoWeft"
         window.center()
         window.contentViewController = NSHostingController(
             rootView: MainRootView()
@@ -273,7 +310,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func runBackupNow() {
-        model.start()
+        model.deletionSync.issueControl(ImmiBridgeControlRequest(command:.check),model:model)
         rebuildStatusMenu()
     }
 
@@ -292,12 +329,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         rebuildStatusMenu()
     }
 
+    @objc private func pauseMatching() {model.deletionSync.requestServiceMode(.paused)}
+
     @objc private func quitApp() {
         NSApp.terminate(nil)
     }
 
     @objc func checkForUpdates() {
-        updaterController.checkForUpdates(nil)
+        // The safety fork must never install an upstream build over its safety state.
+        return
     }
 
     deinit {
@@ -312,6 +352,7 @@ extension Notification.Name {
 
 extension AppDelegate: NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
+        model.deletionSync.refreshAndRecheckPrerequisites()
         rebuildStatusMenu()
     }
 }

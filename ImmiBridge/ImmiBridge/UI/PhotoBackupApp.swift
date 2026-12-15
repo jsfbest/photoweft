@@ -1,5 +1,6 @@
 import SwiftUI
 
+#if !IMMIBRIDGE_GUI_PREVIEW
 @main
 struct PhotoBackupApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
@@ -11,15 +12,18 @@ struct PhotoBackupApp: App {
                 .environmentObject(appDelegate.scheduler)
         }
         .windowStyle(.hiddenTitleBar)
+        #if IMMIBRIDGE_READ_ONLY
+        .defaultSize(width:1100,height:900)
+        #endif
         .commands {
             CommandGroup(after: .appInfo) {
-                Button("Check for Updates...") {
-                    appDelegate.checkForUpdates()
-                }
+                Text("开发版请手动安装更新（不会自动替换当前版本）")
             }
         }
     }
 }
+
+#endif
 
 #if canImport(XCTest)
 struct MainRootView: View {
@@ -31,17 +35,9 @@ struct MainRootView: View {
     @EnvironmentObject private var scheduler: BackupScheduler
 
     var body: some View {
-        Group {
-            if model.shouldShowSetupWizard {
-                SetupWizardView()
-                    .environmentObject(model)
-                    .environmentObject(scheduler)
-            } else {
-                ContentView()
-                    .environmentObject(model)
-                    .environmentObject(scheduler)
-            }
-        }
+        ContentView()
+            .environmentObject(model)
+            .environmentObject(scheduler)
     }
 }
 #endif
