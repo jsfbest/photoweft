@@ -1,0 +1,35 @@
+PhotoWeft 0.1.0 — macOS 13+ / Apple Silicon and Intel
+
+1. Open the DMG and drag PhotoWeft.app to Applications.
+2. Eject the DMG, then launch PhotoWeft from Applications.
+3. Grant full Photos access and connect your own Immich account.
+4. Review associations before explicitly enabling deletion synchronization.
+
+IMPORTANT: This initial preview is ad-hoc signed and NOT Apple notarized.
+macOS may block it. After attempting to open it, you can review the block in
+System Settings > Privacy & Security > Open Anyway, if you trust this download.
+Do not disable Gatekeeper or remove quarantine attributes to install it.
+If your organization disallows unnotarized apps, wait for a notarized release.
+
+Mac uploads default OFF. Deletion permission defaults OFF and is disabled on
+app restart. The app only moves verified assets into Immich trash; it never
+permanently deletes them. Keep independent backups. Closing the window leaves
+the menu-bar app running; use Quit to exit.
+
+Existing installations must retain their original bundle identity and database.
+This public package uses org.photoweft.app; it does not migrate a private or
+legacy installation. Do not replace a differently identified working app unless
+you have an explicit migration plan.
+
+PhotoWeft 由 ImmiBridge 派生。把 App 拖到 Applications 后，从该目录启动。
+首次打开需要照片完整访问权限并登录自己的 Immich。Mac 上传、删除默认关闭。
+此预览版仅本地签名，未通过 Apple 公证，系统可能阻止打开；若信任下载来源，
+首次尝试后可在“系统设置 → 隐私与安全性”核对并选择“仍要打开”。
+不要关闭 Gatekeeper 或清除隔离属性。企业策略禁止时请等待公证版。
+请先备份。旧版不同 bundle ID 的用户不要直接替换，此包不提供数据库迁移。
+
+Source and releases: https://github.com/jsfbest/photoweft
+Upstream: https://github.com/emerysilb/immibridge
+License: MIT (see LICENSE.txt)
+
+Apple installation guidance: https://support.apple.com/en-us/102445

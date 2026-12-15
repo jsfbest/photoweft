@@ -1,4 +1,12 @@
+<p align="center"><img src="assets/photoweft-icon.png" alt="PhotoWeft icon" width="128"></p>
+
 # PhotoWeft
+
+[English](README.md) · [简体中文](README.zh-CN.md)
+
+**[Download PhotoWeft v0.1.0 DMG](https://github.com/jsfbest/photoweft/releases/tag/v0.1.0)** · macOS 13+ · Apple Silicon & Intel
+
+> **Preview release — not notarized by Apple.** This build is ad-hoc signed. macOS may block it; read the installation instructions below before downloading. A notarized release is not available yet.
 
 PhotoWeft is a macOS menu-bar app that links Apple Photos to an existing [Immich](https://immich.app) library and synchronizes source deletions and restores.
 
@@ -25,29 +33,40 @@ Reverse deletion into Apple Photos is not implemented. Mac upload/export functio
 
 The interface supports English and Simplified Chinese, with Overview, Association, Deletion & Recovery, Connection, Advanced and Settings pages. GUI and CLI control one engine over a private local socket. See [CLI usage](docs/cli.md), [safety design](docs/deletion-safety.md) and [testing](docs/acceptance-tests.md).
 
-## Build
+## Install and get started
 
-Requires macOS 13+, Xcode and Python 3. No signed/notarized PhotoWeft release is available yet; upstream ImmiBridge downloads are a different product.
+1. Open the [v0.1.0 release](https://github.com/jsfbest/photoweft/releases/tag/v0.1.0) and download **PhotoWeft-0.1.0-universal.dmg**. The ZIP/tar.gz files labelled “Source code” are for developers, not installers.
+2. Open the DMG and drag **PhotoWeft.app** onto **Applications**.
+3. Eject the DMG and launch PhotoWeft from Applications.
+4. If macOS blocks this unnotarized preview and you trust the download, review the app in **System Settings → Privacy & Security → Open Anyway** after first attempting to open it. See [Apple’s guidance](https://support.apple.com/en-us/102445). Do not disable Gatekeeper or remove quarantine attributes. If organizational policy disallows this, wait for a notarized release.
+5. Grant full Photos access. In **Connection**, sign into your own Immich account using the supported account/password or API-key option. Browser login is independent.
+6. Start association and review the progress and diagnostics. New uploads normally stay with the official Immich client; **Mac upload defaults off**.
+7. After reviewing the associations and safeguards, explicitly enable deletion/restore sync if wanted. **Deletion starts off**, and app restart disables its execution permission. Use **Check and Resume Deletion** after resolving a safety pause.
+
+Keep independent backups. Immich trash is not a permanent backup. Closing the window leaves the menu-bar app running; use Quit to exit it. The CLI is optional; ordinary use does not require Terminal.
+
+The DMG contains INSTALL.txt and LICENSE.txt. A SHA-256 checksum file accompanies the release.
+
+### Existing installations
+
+The public app uses `org.photoweft.app`. Existing installations with a different bundle identity must retain that identity or use an explicit migration; this DMG does not silently import their database or Keychain. Do not replace a working legacy installation without a migration plan.
+
+## Build from source (developers)
+
+Requires macOS 13+, Xcode and Python 3. You do not need these tools to use the DMG.
 
 ```bash
 git clone https://github.com/jsfbest/photoweft.git
 cd photoweft
 ./scripts/build_formal_app.sh
+./scripts/package_dmg.sh
 ```
 
-This creates `build/PhotoWeft.app`; it does not install or start it. A formal build can access production services, but runtime deletion and upload controls still apply. New installations default to `org.photoweft.app`.
+The formal script builds a universal `build/PhotoWeft.app` without installing or starting it; the packaging script creates the DMG and checksum. New-install identity defaults to `org.photoweft.app`. Existing compatible installations can set `BUNDLE_ID` and `OUTPUT_APP_DIR` for their own build; the public packaging script intentionally requires the public identity.
 
-```bash
-# For your own identity or a compatible existing installation:
-BUNDLE_ID=org.example.PhotoWeft OUTPUT_APP_DIR=build/PhotoWeft.app ./scripts/build_formal_app.sh
-```
+Default Xcode/source builds use an isolated test boundary. `IMMIBRIDGE_READ_ONLY` permits production reads but locks mutations; `IMMIBRIDGE_FORMAL` enables production-capable behavior with runtime safety controls. Local ad-hoc signing can require Photos and Keychain authorization again after updates. Developer ID signing and notarization remain separate distribution work.
 
-Default Xcode/source builds use an isolated test boundary. `IMMIBRIDGE_READ_ONLY` permits production reads but locks mutations; `IMMIBRIDGE_FORMAL` enables production-capable behavior. Local ad-hoc signing can require Photos and Keychain authorization again after updates. Developer ID signing and notarization remain separate distribution work.
-
-```bash
-./scripts/photoweft status --json
-./scripts/photoweft settings get
-```
+For optional CLI usage, see [docs/cli.md](docs/cli.md).
 
 ## Tests
 

@@ -26,6 +26,7 @@ xcodebuild -project ImmiBridge/ImmiBridge.xcodeproj -scheme ImmiBridge \
     CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
     "PRODUCT_BUNDLE_IDENTIFIER=$BUNDLE_ID" PRODUCT_NAME=PhotoWeft PRODUCT_MODULE_NAME=ImmiBridge \
     MACOSX_DEPLOYMENT_TARGET=13.0 SWIFT_EMIT_LOC_STRINGS=YES \
+    'ARCHS=arm64 x86_64' ONLY_ACTIVE_ARCH=NO \
     'OTHER_SWIFT_FLAGS=$(inherited) -D IMMIBRIDGE_FORMAL' \
     'OTHER_LDFLAGS=$(inherited) -Wl,-dead_strip_dylibs' build
 
